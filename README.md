@@ -120,8 +120,7 @@ cargo test --workspace -- --nocapture
 - **客户端（Linux / Windows / macOS 三端）**：
   - `chat-client-linux-x86_64.tar.gz`
   - `chat-client-windows-x86_64.zip`
-  - `chat-client-macos-arm64.dmg`（Apple Silicon，内含 `ChatP2P.app`）
-  - `chat-client-macos-x86_64.dmg`（Intel Mac，内含 `ChatP2P.app`）
+  - `chat-client-macos-arm64.dmg`（Apple Silicon M 系列芯片，内含 `ChatP2P.app`）
 - **校验文件**：`SHA256SUMS.txt`
 
 ### 触发方式
