@@ -30,6 +30,8 @@ pub enum BackendCommand {
         nickname: String,
         password: String,
     },
+    /// Manually trigger an immediate reconnect attempt when disconnected.
+    ReconnectNow,
     Disconnect,
     SearchUsers {
         query: String,
@@ -76,6 +78,11 @@ pub enum UiEvent {
     },
     AuthError(String),
     Disconnected(String),
+    /// Server connection dropped after login; backend is automatically reconnecting.
+    Reconnecting {
+        attempt: u32,
+        delay_secs: u64,
+    },
     Toast {
         message: String,
         is_error: bool,
@@ -168,6 +175,7 @@ enum PendingInitiatedSession {
 }
 
 struct ActiveWs {
+    conn_gen: u64,
     out_tx: tokio_mpsc::UnboundedSender<ClientPacket>,
     reader_task: tokio::task::JoinHandle<()>,
     writer_task: tokio::task::JoinHandle<()>,
@@ -177,6 +185,22 @@ impl ActiveWs {
     fn shutdown(self) {
         self.reader_task.abort();
         self.writer_task.abort();
+    }
+}
+
+#[derive(Clone)]
+struct SavedCredentials {
+    server_url: String,
+    username: String,
+    password: String,
+}
+
+fn reconnect_backoff_secs(attempt: u32) -> u64 {
+    match attempt {
+        0 | 1 => 1,
+        2 => 2,
+        3 => 3,
+        _ => 5,
     }
 }
 
@@ -207,8 +231,27 @@ async fn run_backend(
     let current_server_host: Arc<Mutex<String>> = Arc::new(Mutex::new("127.0.0.1".to_string()));
     let (ws_in_tx, mut ws_in_rx) = tokio_mpsc::unbounded_channel::<WsIncoming>();
     let mut active_ws: Option<ActiveWs> = None;
+    let mut ws_gen: u64 = 0;
+
+    // Credentials remembered after successful auth so we can auto-relogin after server restarts.
+    let mut pending_creds: Option<SavedCredentials> = None;
+    let mut saved_session: Option<SavedCredentials> = None;
+    let mut reconnect_attempt: u32 = 0;
+    let mut reconnect_deadline: Option<tokio::time::Instant> = None;
+
+    // Periodic heartbeat to detect silent network / server stalls.
+    let mut last_server_activity = tokio::time::Instant::now();
+    let mut heartbeat_interval = tokio::time::interval(Duration::from_secs(10));
+    heartbeat_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
+        let reconnect_sleep = async {
+            match reconnect_deadline {
+                Some(deadline) => tokio::time::sleep_until(deadline).await,
+                None => std::future::pending::<()>().await,
+            }
+        };
+
         tokio::select! {
             Some(cmd) = cmd_rx.recv() => {
                 match cmd {
@@ -216,15 +259,37 @@ async fn run_backend(
                         if let Some(old) = active_ws.take() {
                             old.shutdown();
                         }
+                        reconnect_deadline = None;
+                        reconnect_attempt = 0;
+                        saved_session = None;
                         *current_server_host.lock().await = extract_host(&server_url);
-                        match connect_ws(&server_url, ws_in_tx.clone()).await {
-                            Ok(ws) => {
+                        ws_gen += 1;
+                        match tokio::time::timeout(
+                            Duration::from_secs(5),
+                            connect_ws(&server_url, ws_gen, ws_in_tx.clone()),
+                        )
+                        .await
+                        {
+                            Ok(Ok(ws)) => {
+                                pending_creds = Some(SavedCredentials {
+                                    server_url,
+                                    username: username.clone(),
+                                    password: password.clone(),
+                                });
+                                last_server_activity = tokio::time::Instant::now();
                                 let _ = ws.out_tx.send(ClientPacket::Login { username, password });
                                 active_ws = Some(ws);
                             }
-                            Err(e) => {
+                            Ok(Err(e)) => {
+                                pending_creds = None;
                                 let _ = ui_tx.unbounded_send(UiEvent::AuthError(format!(
                                     "无法连接聊天服务器 ({server_url}): {e}"
+                                )));
+                            }
+                            Err(_) => {
+                                pending_creds = None;
+                                let _ = ui_tx.unbounded_send(UiEvent::AuthError(format!(
+                                    "连接聊天服务器超时 ({server_url})"
                                 )));
                             }
                         }
@@ -233,34 +298,76 @@ async fn run_backend(
                         if let Some(old) = active_ws.take() {
                             old.shutdown();
                         }
+                        reconnect_deadline = None;
+                        reconnect_attempt = 0;
+                        saved_session = None;
                         *current_server_host.lock().await = extract_host(&server_url);
-                        match connect_ws(&server_url, ws_in_tx.clone()).await {
-                            Ok(ws) => {
+                        ws_gen += 1;
+                        match tokio::time::timeout(
+                            Duration::from_secs(5),
+                            connect_ws(&server_url, ws_gen, ws_in_tx.clone()),
+                        )
+                        .await
+                        {
+                            Ok(Ok(ws)) => {
+                                pending_creds = Some(SavedCredentials {
+                                    server_url,
+                                    username: username.clone(),
+                                    password: password.clone(),
+                                });
+                                last_server_activity = tokio::time::Instant::now();
                                 let _ = ws.out_tx.send(ClientPacket::Register { username, nickname, password });
                                 active_ws = Some(ws);
                             }
-                            Err(e) => {
+                            Ok(Err(e)) => {
+                                pending_creds = None;
                                 let _ = ui_tx.unbounded_send(UiEvent::AuthError(format!(
                                     "无法连接聊天服务器 ({server_url}): {e}"
                                 )));
                             }
+                            Err(_) => {
+                                pending_creds = None;
+                                let _ = ui_tx.unbounded_send(UiEvent::AuthError(format!(
+                                    "连接聊天服务器超时 ({server_url})"
+                                )));
+                            }
+                        }
+                    }
+                    BackendCommand::ReconnectNow => {
+                        if active_ws.is_none() && saved_session.is_some() {
+                            reconnect_deadline = Some(tokio::time::Instant::now());
                         }
                     }
                     BackendCommand::Disconnect => {
                         if let Some(old) = active_ws.take() {
                             old.shutdown();
                         }
+                        ws_gen += 1;
+                        saved_session = None;
+                        pending_creds = None;
+                        reconnect_deadline = None;
+                        reconnect_attempt = 0;
                         *current_user_id.lock().await = None;
                         pending_sessions.lock().await.clear();
                     }
                     BackendCommand::SearchUsers { query } => {
-                        send_ws(&active_ws, ClientPacket::SearchUsers { query });
+                        if !send_ws_or_warn(&active_ws, ClientPacket::SearchUsers { query }, &ui_tx) {
+                            continue;
+                        }
                     }
                     BackendCommand::SendFriendRequest { to_user_id, greeting } => {
-                        send_ws(&active_ws, ClientPacket::SendFriendRequest { to_user_id, greeting });
+                        let _ = send_ws_or_warn(
+                            &active_ws,
+                            ClientPacket::SendFriendRequest { to_user_id, greeting },
+                            &ui_tx,
+                        );
                     }
                     BackendCommand::RespondFriendRequest { request_id, accept } => {
-                        send_ws(&active_ws, ClientPacket::RespondFriendRequest { request_id, accept });
+                        let _ = send_ws_or_warn(
+                            &active_ws,
+                            ClientPacket::RespondFriendRequest { request_id, accept },
+                            &ui_tx,
+                        );
                     }
                     BackendCommand::LoadHistory { peer_user_id } => {
                         send_ws(&active_ws, ClientPacket::LoadHistory { peer_user_id, limit: 150 });
@@ -269,11 +376,15 @@ async fn run_backend(
                         send_ws(&active_ws, ClientPacket::MarkRead { peer_user_id });
                     }
                     BackendCommand::SendTextMessage { to_user_id, content } => {
-                        send_ws(&active_ws, ClientPacket::SendTextMessage {
-                            client_msg_id: Uuid::new_v4().to_string(),
-                            to_user_id,
-                            content,
-                        });
+                        let _ = send_ws_or_warn(
+                            &active_ws,
+                            ClientPacket::SendTextMessage {
+                                client_msg_id: Uuid::new_v4().to_string(),
+                                to_user_id,
+                                content,
+                            },
+                            &ui_tx,
+                        );
                     }
                     BackendCommand::SetSimulateNatBlock { blocked } => {
                         p2p.set_simulate_nat_block(blocked);
@@ -292,6 +403,10 @@ async fn run_backend(
                     }
                     BackendCommand::ProbeP2p { peer_user_id } => {
                         let Some(ws_tx) = active_ws.as_ref().map(|w| w.out_tx.clone()) else {
+                            let _ = ui_tx.unbounded_send(UiEvent::Toast {
+                                message: "当前与服务器断开，正在自动重连，请稍候再试".to_string(),
+                                is_error: true,
+                            });
                             continue;
                         };
                         let p2p_c = p2p.clone();
@@ -322,6 +437,10 @@ async fn run_backend(
                     }
                     BackendCommand::SendFile { peer_user_id, file_path } => {
                         let Some(ws_tx) = active_ws.as_ref().map(|w| w.out_tx.clone()) else {
+                            let _ = ui_tx.unbounded_send(UiEvent::Toast {
+                                message: "当前与服务器断开，无法交换 P2P 打洞信令，正在自动重连...".to_string(),
+                                is_error: true,
+                            });
                             continue;
                         };
                         let p2p_c = p2p.clone();
@@ -404,12 +523,60 @@ async fn run_backend(
 
             Some(ws_msg) = ws_in_rx.recv() => {
                 match ws_msg {
-                    WsIncoming::Closed(reason) => {
-                        active_ws = None;
+                    WsIncoming::Closed { conn_gen, reason } => {
+                        // Ignore stale close notifications from already-replaced connections.
+                        if active_ws.as_ref().is_none_or(|w| w.conn_gen != conn_gen) {
+                            continue;
+                        }
+                        if let Some(old) = active_ws.take() {
+                            old.shutdown();
+                        }
                         *current_user_id.lock().await = None;
-                        let _ = ui_tx.unbounded_send(UiEvent::Disconnected(reason));
+
+                        if saved_session.is_some() {
+                            reconnect_attempt = reconnect_attempt.saturating_add(1);
+                            let delay_secs = reconnect_backoff_secs(reconnect_attempt);
+                            reconnect_deadline =
+                                Some(tokio::time::Instant::now() + Duration::from_secs(delay_secs));
+                            tracing::warn!(
+                                "WebSocket 断开 ({})，将在 {}s 后进行第 {} 次自动重连",
+                                reason,
+                                delay_secs,
+                                reconnect_attempt
+                            );
+                            let _ = ui_tx.unbounded_send(UiEvent::Reconnecting {
+                                attempt: reconnect_attempt,
+                                delay_secs,
+                            });
+                        } else {
+                            pending_creds = None;
+                            let _ = ui_tx.unbounded_send(UiEvent::Disconnected(reason));
+                        }
                     }
-                    WsIncoming::Packet(pkt) => {
+                    WsIncoming::Packet { conn_gen, pkt } => {
+                        if active_ws.as_ref().is_none_or(|w| w.conn_gen != conn_gen) {
+                            continue;
+                        }
+                        last_server_activity = tokio::time::Instant::now();
+
+                        match &pkt {
+                            ServerPacket::AuthOk { .. } => {
+                                if let Some(creds) = pending_creds.take() {
+                                    saved_session = Some(creds);
+                                }
+                                reconnect_attempt = 0;
+                                reconnect_deadline = None;
+                            }
+                            ServerPacket::AuthError { .. } => {
+                                // Stop auto-reconnecting if server explicitly rejected credentials.
+                                pending_creds = None;
+                                saved_session = None;
+                                reconnect_deadline = None;
+                                reconnect_attempt = 0;
+                            }
+                            _ => {}
+                        }
+
                         handle_server_packet(
                             pkt,
                             &active_ws,
@@ -420,6 +587,82 @@ async fn run_backend(
                             &ui_tx,
                         )
                         .await;
+                    }
+                }
+            }
+
+            _ = reconnect_sleep => {
+                reconnect_deadline = None;
+                if active_ws.is_some() {
+                    continue;
+                }
+                let Some(creds) = saved_session.clone() else {
+                    continue;
+                };
+                *current_server_host.lock().await = extract_host(&creds.server_url);
+                ws_gen += 1;
+                tracing::info!(
+                    "正在尝试第 {} 次自动重连服务器: {}",
+                    reconnect_attempt,
+                    creds.server_url
+                );
+                match tokio::time::timeout(
+                    Duration::from_secs(5),
+                    connect_ws(&creds.server_url, ws_gen, ws_in_tx.clone()),
+                )
+                .await
+                {
+                    Ok(Ok(ws)) => {
+                        last_server_activity = tokio::time::Instant::now();
+                        let _ = ws.out_tx.send(ClientPacket::Login {
+                            username: creds.username,
+                            password: creds.password,
+                        });
+                        active_ws = Some(ws);
+                    }
+                    Ok(Err(e)) => {
+                        tracing::debug!("自动重连失败: {}", e);
+                        reconnect_attempt = reconnect_attempt.saturating_add(1);
+                        let delay_secs = reconnect_backoff_secs(reconnect_attempt);
+                        reconnect_deadline =
+                            Some(tokio::time::Instant::now() + Duration::from_secs(delay_secs));
+                        let _ = ui_tx.unbounded_send(UiEvent::Reconnecting {
+                            attempt: reconnect_attempt,
+                            delay_secs,
+                        });
+                    }
+                    Err(_) => {
+                        reconnect_attempt = reconnect_attempt.saturating_add(1);
+                        let delay_secs = reconnect_backoff_secs(reconnect_attempt);
+                        reconnect_deadline =
+                            Some(tokio::time::Instant::now() + Duration::from_secs(delay_secs));
+                        let _ = ui_tx.unbounded_send(UiEvent::Reconnecting {
+                            attempt: reconnect_attempt,
+                            delay_secs,
+                        });
+                    }
+                }
+            }
+
+            _ = heartbeat_interval.tick() => {
+                if let Some(ws) = active_ws.as_ref() {
+                    if last_server_activity.elapsed() > Duration::from_secs(25) {
+                        if let Some(old) = active_ws.take() {
+                            old.shutdown();
+                        }
+                        *current_user_id.lock().await = None;
+                        if saved_session.is_some() {
+                            reconnect_attempt = reconnect_attempt.saturating_add(1);
+                            let delay_secs = reconnect_backoff_secs(reconnect_attempt);
+                            reconnect_deadline =
+                                Some(tokio::time::Instant::now() + Duration::from_secs(delay_secs));
+                            let _ = ui_tx.unbounded_send(UiEvent::Reconnecting {
+                                attempt: reconnect_attempt,
+                                delay_secs,
+                            });
+                        }
+                    } else {
+                        let _ = ws.out_tx.send(ClientPacket::Ping);
                     }
                 }
             }
@@ -844,22 +1087,28 @@ fn spawn_signaling_timeout(
 }
 
 enum WsIncoming {
-    Packet(ServerPacket),
-    Closed(String),
+    Packet { conn_gen: u64, pkt: ServerPacket },
+    Closed { conn_gen: u64, reason: String },
 }
 
 async fn connect_ws(
     url: &str,
+    conn_gen: u64,
     in_tx: tokio_mpsc::UnboundedSender<WsIncoming>,
 ) -> anyhow::Result<ActiveWs> {
     let (stream, _) = tokio_tungstenite::connect_async(url).await?;
     let (mut sink, mut source) = stream.split();
     let (out_tx, mut out_rx) = tokio_mpsc::unbounded_channel::<ClientPacket>();
 
+    let in_tx_writer = in_tx.clone();
     let writer_task = tokio::spawn(async move {
         while let Some(pkt) = out_rx.recv().await {
             if let Ok(json) = serde_json::to_string(&pkt) {
-                if sink.send(Message::Text(json.into())).await.is_err() {
+                if let Err(e) = sink.send(Message::Text(json.into())).await {
+                    let _ = in_tx_writer.send(WsIncoming::Closed {
+                        conn_gen,
+                        reason: format!("发送消息失败，连接已中断: {e}"),
+                    });
                     break;
                 }
             }
@@ -871,21 +1120,28 @@ async fn connect_ws(
             match item {
                 Ok(Message::Text(text)) => {
                     if let Ok(pkt) = serde_json::from_str::<ServerPacket>(&text) {
-                        let _ = in_tx.send(WsIncoming::Packet(pkt));
+                        let _ = in_tx.send(WsIncoming::Packet { conn_gen, pkt });
                     }
                 }
                 Ok(Message::Close(_)) => break,
                 Err(e) => {
-                    let _ = in_tx.send(WsIncoming::Closed(format!("与服务器连接断开: {e}")));
+                    let _ = in_tx.send(WsIncoming::Closed {
+                        conn_gen,
+                        reason: format!("与服务器连接断开: {e}"),
+                    });
                     return;
                 }
                 _ => {}
             }
         }
-        let _ = in_tx.send(WsIncoming::Closed("与服务器连接已断开".to_string()));
+        let _ = in_tx.send(WsIncoming::Closed {
+            conn_gen,
+            reason: "与服务器连接已断开".to_string(),
+        });
     });
 
     Ok(ActiveWs {
+        conn_gen,
         out_tx,
         reader_task,
         writer_task,
@@ -895,6 +1151,22 @@ async fn connect_ws(
 fn send_ws(active: &Option<ActiveWs>, pkt: ClientPacket) {
     if let Some(ws) = active {
         let _ = ws.out_tx.send(pkt);
+    }
+}
+
+fn send_ws_or_warn(
+    active: &Option<ActiveWs>,
+    pkt: ClientPacket,
+    ui_tx: &futures_mpsc::UnboundedSender<UiEvent>,
+) -> bool {
+    if let Some(ws) = active {
+        ws.out_tx.send(pkt).is_ok()
+    } else {
+        let _ = ui_tx.unbounded_send(UiEvent::Toast {
+            message: "当前与服务器断开，正在自动重连，请稍候...".to_string(),
+            is_error: true,
+        });
+        false
     }
 }
 
@@ -914,4 +1186,98 @@ fn extract_host(ws_url: &str) -> String {
 
 fn resolve_stun_addr(host: &str, port: u16) -> Option<SocketAddr> {
     (host, port).to_socket_addrs().ok()?.next()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn wait_event<F>(
+        rx: &mut futures_mpsc::UnboundedReceiver<UiEvent>,
+        timeout: Duration,
+        mut pred: F,
+    ) -> UiEvent
+    where
+        F: FnMut(&UiEvent) -> bool,
+    {
+        tokio::time::timeout(timeout, async {
+            while let Some(ev) = rx.next().await {
+                if pred(&ev) {
+                    return ev;
+                }
+            }
+            panic!("ui event channel closed unexpectedly");
+        })
+        .await
+        .expect("timed out waiting for expected UiEvent")
+    }
+
+    #[tokio::test]
+    async fn auto_reconnects_after_server_restart() {
+        let tmp = std::env::temp_dir().join(format!("chat_reconnect_{}", Uuid::new_v4()));
+        tokio::fs::create_dir_all(&tmp).await.unwrap();
+        let db_path = tmp.join("server.db");
+        let dl_dir = tmp.join("downloads");
+
+        // 1. Start initial server on ephemeral ports and remember its exact addresses.
+        let server1 = chat_server::start_server(
+            "127.0.0.1:0".parse().unwrap(),
+            "127.0.0.1:0".parse().unwrap(),
+            &db_path,
+        )
+        .await
+        .expect("start server1");
+        let ws_addr = server1.ws_addr;
+        let stun_addr = server1.stun_addr;
+        let ws_url = format!("ws://{ws_addr}/ws");
+
+        let (backend, mut ui_rx) = BackendHandle::spawn(dl_dir);
+
+        // 2. Register & log in through the real client BackendHandle.
+        backend.send(BackendCommand::Register {
+            server_url: ws_url.clone(),
+            username: "reconn_user".into(),
+            nickname: "重连测试".into(),
+            password: "password123".into(),
+        });
+        wait_event(&mut ui_rx, Duration::from_secs(5), |e| {
+            matches!(e, UiEvent::StateSynced { .. })
+        })
+        .await;
+
+        // 3. Simulate server crash / abrupt shutdown.
+        server1.shutdown();
+        // Give OS a moment to close listening socket & notify client TCP stream.
+        wait_event(&mut ui_rx, Duration::from_secs(5), |e| {
+            matches!(e, UiEvent::Reconnecting { attempt, .. } if *attempt >= 1)
+        })
+        .await;
+
+        // 4. Restart a fresh server on the SAME address & SQLite database.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let server2 = chat_server::start_server(ws_addr, stun_addr, &db_path)
+            .await
+            .expect("restart server2 on same port");
+
+        // 5. Client MUST automatically reconnect, re-authenticate, and resync state!
+        wait_event(&mut ui_rx, Duration::from_secs(6), |e| {
+            matches!(e, UiEvent::AuthOk { user } if user.username == "reconn_user")
+        })
+        .await;
+        wait_event(&mut ui_rx, Duration::from_secs(5), |e| {
+            matches!(e, UiEvent::StateSynced { .. })
+        })
+        .await;
+
+        // 6. Verify regular RPC works again immediately after auto-reconnect.
+        backend.send(BackendCommand::SearchUsers { query: "".into() });
+        wait_event(&mut ui_rx, Duration::from_secs(5), |e| {
+            matches!(e, UiEvent::SearchResults { .. })
+        })
+        .await;
+
+        backend.send(BackendCommand::Disconnect);
+        server2.shutdown();
+        let _ = tokio::fs::remove_dir_all(&tmp).await;
+    }
 }

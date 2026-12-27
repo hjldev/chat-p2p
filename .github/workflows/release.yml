@@ -156,8 +156,27 @@ jobs:
           STAGE="dist/chat-client-linux-x86_64"
           mkdir -p "$STAGE"
           cp "$BIN" "$STAGE/"
+          cp crates/chat-client/assets/icon.png "$STAGE/chat-client.png"
           cp README.md "$STAGE/"
-          chmod +x "$STAGE/chat-client"
+          cat > "$STAGE/install-desktop.sh" <<'EOF'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          DIR="$(cd "$(dirname "$0")" && pwd)"
+          mkdir -p "$HOME/.local/share/applications" "$HOME/.local/share/icons/hicolor/512x512/apps"
+          cp "$DIR/chat-client.png" "$HOME/.local/share/icons/hicolor/512x512/apps/chat-p2p.png"
+          cat > "$HOME/.local/share/applications/chat-p2p.desktop" <<DESKTOP
+          [Desktop Entry]
+          Type=Application
+          Name=微连 ChatP2P
+          Comment=Rust + GPUI P2P Direct File & Chat Client
+          Exec=$DIR/chat-client
+          Icon=chat-p2p
+          Terminal=false
+          Categories=Network;InstantMessaging;
+          DESKTOP
+          echo "已安装桌面快捷方式与图标: ~/.local/share/applications/chat-p2p.desktop"
+          EOF
+          chmod +x "$STAGE/chat-client" "$STAGE/install-desktop.sh"
           tar -C dist -czf "dist/chat-client-linux-x86_64.tar.gz" "chat-client-linux-x86_64"
 
       - name: Upload Linux client artifact
@@ -244,6 +263,7 @@ jobs:
           mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
 
           cp "target/aarch64-apple-darwin/release/chat-client" "$APP_DIR/Contents/MacOS/chat-client"
+          cp "crates/chat-client/assets/AppIcon.icns" "$APP_DIR/Contents/Resources/AppIcon.icns"
           chmod +x "$APP_DIR/Contents/MacOS/chat-client"
 
           cat > "$APP_DIR/Contents/Info.plist" <<EOF
@@ -255,6 +275,8 @@ jobs:
             <string>zh_CN</string>
             <key>CFBundleExecutable</key>
             <string>chat-client</string>
+            <key>CFBundleIconFile</key>
+            <string>AppIcon</string>
             <key>CFBundleIdentifier</key>
             <string>com.chatp2p.desktop</string>
             <key>CFBundleInfoDictionaryVersion</key>

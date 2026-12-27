@@ -343,26 +343,56 @@ impl ChatApp {
         cx.notify();
     }
 
+    pub fn reconnect_now(&mut self, cx: &mut Context<Self>) {
+        self.backend.send(BackendCommand::ReconnectNow);
+        cx.notify();
+    }
+
     fn apply_ui_event(&mut self, ev: UiEvent, cx: &mut Context<Self>) {
         match ev {
             UiEvent::AuthOk { user } => {
+                let was_reconnecting = self.state.reconnecting;
                 self.state.auth_busy = false;
                 self.state.auth_error = None;
                 self.state.connected = true;
+                self.state.reconnecting = false;
+                self.state.reconnect_attempt = 0;
                 self.state.me = Some(user);
+                if was_reconnecting {
+                    self.state.toast = Some((
+                        "已自动重新连接服务器，消息与好友状态已同步".to_string(),
+                        false,
+                    ));
+                }
             }
             UiEvent::AuthError(msg) => {
                 self.state.auth_busy = false;
-                self.state.auth_error = Some(msg);
+                self.state.reconnecting = false;
+                self.state.connected = false;
+                if self.state.me.is_some() {
+                    self.state.toast = Some((format!("自动重连认证失败: {msg}，请重新登录"), true));
+                } else {
+                    self.state.auth_error = Some(msg);
+                }
             }
             UiEvent::Disconnected(reason) => {
                 if self.state.me.is_some() {
                     self.state.toast = Some((reason, true));
                     self.state.connected = false;
+                    self.state.reconnecting = false;
                 } else {
                     self.state.auth_busy = false;
                     self.state.auth_error = Some(reason);
                 }
+            }
+            UiEvent::Reconnecting {
+                attempt,
+                delay_secs,
+            } => {
+                self.state.connected = false;
+                self.state.reconnecting = true;
+                self.state.reconnect_attempt = attempt;
+                self.state.reconnect_delay_secs = delay_secs;
             }
             UiEvent::Toast { message, is_error } => {
                 self.state.toast = Some((message, is_error));
@@ -377,13 +407,15 @@ impl ChatApp {
                 self.state.friends = friends;
                 self.state.friend_requests = friend_requests;
                 self.state.conversations = conversations;
-                if self.state.selected_chat_peer_id.is_none() {
-                    if let Some(first) = self.state.conversations.first() {
-                        let pid = first.peer.id.clone();
-                        self.state.selected_chat_peer_id = Some(pid.clone());
-                        self.backend
-                            .send(BackendCommand::LoadHistory { peer_user_id: pid });
-                    }
+                if let Some(pid) = self.state.selected_chat_peer_id.clone() {
+                    // Reload active chat history on reconnect so missed messages appear immediately.
+                    self.backend
+                        .send(BackendCommand::LoadHistory { peer_user_id: pid });
+                } else if let Some(first) = self.state.conversations.first() {
+                    let pid = first.peer.id.clone();
+                    self.state.selected_chat_peer_id = Some(pid.clone());
+                    self.backend
+                        .send(BackendCommand::LoadHistory { peer_user_id: pid });
                 }
             }
             UiEvent::SearchResults { users } => {

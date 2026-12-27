@@ -2,7 +2,7 @@ use crate::db::Database;
 use chat_protocol::ServerPacket;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use tokio::sync::{RwLock, mpsc};
+use tokio::sync::{RwLock, broadcast, mpsc};
 
 pub type ClientTx = mpsc::UnboundedSender<ServerPacket>;
 
@@ -12,14 +12,18 @@ pub struct AppState {
     pub stun_port: u16,
     /// Online users keyed by `user_id` -> `(conn_id, tx)` so re-logins replace stale handles cleanly.
     online: Arc<RwLock<HashMap<String, (u64, ClientTx)>>>,
+    /// Broadcast signal fired on server shutdown to promptly close active WebSocket streams.
+    pub shutdown_tx: broadcast::Sender<()>,
 }
 
 impl AppState {
     pub fn new(db: Database, stun_port: u16) -> Self {
+        let (shutdown_tx, _) = broadcast::channel(4);
         Self {
             db: Arc::new(db),
             stun_port,
             online: Arc::new(RwLock::new(HashMap::new())),
+            shutdown_tx,
         }
     }
 

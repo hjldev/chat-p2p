@@ -32,8 +32,16 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
     });
 
     let mut authed_user_id: Option<String> = None;
+    let mut shutdown_rx = state.shutdown_tx.subscribe();
 
-    while let Some(Ok(msg)) = ws_rx.next().await {
+    loop {
+        let next_msg = tokio::select! {
+            _ = shutdown_rx.recv() => break,
+            item = ws_rx.next() => item,
+        };
+        let Some(Ok(msg)) = next_msg else {
+            break;
+        };
         let text = match msg {
             Message::Text(t) => t.to_string(),
             Message::Close(_) => break,

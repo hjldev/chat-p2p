@@ -20,10 +20,12 @@ pub struct RunningServer {
     pub stun_addr: SocketAddr,
     pub http_task: tokio::task::JoinHandle<()>,
     pub stun_task: tokio::task::JoinHandle<()>,
+    shutdown_tx: tokio::sync::broadcast::Sender<()>,
 }
 
 impl RunningServer {
     pub fn shutdown(self) {
+        let _ = self.shutdown_tx.send(());
         self.http_task.abort();
         self.stun_task.abort();
     }
@@ -37,6 +39,7 @@ pub async fn start_server(
     let db = Database::open(db_path)?;
     let (stun_addr, stun_task) = spawn_stun_server(stun_bind).await?;
     let state = AppState::new(db, stun_addr.port());
+    let shutdown_tx = state.shutdown_tx.clone();
 
     let app = Router::new()
         .route("/health", get(health))
@@ -58,6 +61,7 @@ pub async fn start_server(
         stun_addr,
         http_task,
         stun_task,
+        shutdown_tx,
     })
 }
 

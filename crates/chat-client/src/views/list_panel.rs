@@ -12,6 +12,9 @@ use gpui_kit::*;
 pub fn render_list_panel(app: &mut ChatApp, cx: &mut Context<ChatApp>) -> impl IntoElement {
     let filter_text = app.filter_input.read(cx).value().trim().to_lowercase();
     let active_tab = app.state.active_tab;
+    let is_reconnecting = app.state.reconnecting || !app.state.connected;
+    let reconnect_attempt = app.state.reconnect_attempt;
+    let reconnect_delay = app.state.reconnect_delay_secs;
 
     div()
         .flex()
@@ -65,6 +68,52 @@ pub fn render_list_panel(app: &mut ChatApp, cx: &mut Context<ChatApp>) -> impl I
                         ),
                 ),
         )
+        // WeChat-style connection lost / auto-reconnecting banner
+        .when(is_reconnecting, |el| {
+            let label = if reconnect_attempt > 0 {
+                format!(
+                    "连接断开，{}s 后第 {} 次重连...",
+                    reconnect_delay, reconnect_attempt
+                )
+            } else {
+                "与服务器连接断开，正在重连...".to_string()
+            };
+            el.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .px_3()
+                    .py(px(7.0))
+                    .bg(colors::c(colors::WARN_BG))
+                    .border_b_1()
+                    .border_color(colors::c(0xFFE58F))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(11.0))
+                            .text_color(colors::c(0xA85B00))
+                            .truncate()
+                            .child(label),
+                    )
+                    .child(
+                        div()
+                            .id("btn-reconnect-now")
+                            .flex_shrink_0()
+                            .cursor_pointer()
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(colors::c(colors::INFO_BLUE))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.reconnect_now(cx);
+                            }))
+                            .child("立即重连"),
+                    ),
+            )
+        })
         // Scrollable list content
         .child(
             div()

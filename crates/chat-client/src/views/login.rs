@@ -1,12 +1,22 @@
 use crate::app_state::AuthMode;
 use crate::theme::colors;
 use crate::views::root::ChatApp;
-use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants as _};
 use gpui_kit::component::input::Input;
-use gpui_kit::component::Icon;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use std::sync::{Arc, OnceLock};
+
+fn brand_icon() -> Arc<Image> {
+    static ICON: OnceLock<Arc<Image>> = OnceLock::new();
+    ICON.get_or_init(|| {
+        Arc::new(Image::from_bytes(
+            ImageFormat::Png,
+            include_bytes!("../../assets/icon.png").to_vec(),
+        ))
+    })
+    .clone()
+}
 
 pub fn render_login(
     app: &mut ChatApp,
@@ -50,19 +60,10 @@ pub fn render_login(
                         .gap_2()
                         .mb_2()
                         .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .w(px(56.0))
-                                .h(px(56.0))
-                                .rounded(px(14.0))
-                                .bg(colors::c(colors::WECHAT_GREEN))
-                                .child(
-                                    Icon::new(IconName::MessageCircle)
-                                        .size(px(30.0))
-                                        .text_color(rgb(0xFFFFFF)),
-                                ),
+                            img(ImageSource::Image(brand_icon()))
+                                .w(px(64.0))
+                                .h(px(64.0))
+                                .object_fit(ObjectFit::Contain),
                         )
                         .child(
                             div()
