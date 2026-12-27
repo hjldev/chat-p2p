@@ -116,11 +116,13 @@ cargo test --workspace -- --nocapture
 
 工作流配置位于 `.github/workflows/release.yml`：
 
-- **服务器端（Linux）**：`chat-server-linux-x86_64.tar.gz`（已开启 `rusqlite` `bundled` 静态内嵌 SQLite，无额外动态库依赖）
-- **客户端（Linux / Windows / macOS 三端）**：
-  - `chat-client-linux-x86_64.tar.gz`
+- **服务器端（Linux）**：`chat-server-linux-x86_64.tar.gz`（Ubuntu 22.04 容器构建，GLIBC ≤ 2.35，静态内嵌 SQLite）
+- **客户端（自动构建 Linux & Windows）**：
+  - `chat-client-linux-x86_64.tar.gz`（Ubuntu 22.04 容器构建，GLIBC ≤ 2.35）
   - `chat-client-windows-x86_64.zip`
-  - `chat-client-macos-arm64.dmg`（Apple Silicon M 系列芯片，内含 `ChatP2P.app`）
+- **macOS 客户端（按需手动构建）**：
+  - GitHub Actions 手动触发时勾选 `build_macos` 可生成 `chat-client-macos-arm64.dmg`；
+  - 或在本地 M 系列 Mac 直接执行 `cargo build --release -p chat-client` 构建。
 - **校验文件**：`SHA256SUMS.txt`
 
 ### 触发方式

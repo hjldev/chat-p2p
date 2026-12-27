@@ -11,8 +11,13 @@ on:
         required: false
         default: "0.1.0"
         type: string
+      build_macos:
+        description: "是否同时构建 macOS (Apple Silicon) 客户端（默认关闭，仅按需手动开启）"
+        required: false
+        default: false
+        type: boolean
       macos_runner:
-        description: "macOS Apple Silicon Runner 池（如遇排队拥堵可切换）"
+        description: "macOS Apple Silicon Runner 池（开启 build_macos 时生效）"
         required: false
         default: "macos-15"
         type: choice
@@ -35,6 +40,9 @@ jobs:
     runs-on: ubuntu-latest
     container:
       image: ubuntu:22.04
+    defaults:
+      run:
+        shell: bash
     env:
       DEBIAN_FRONTEND: noninteractive
     steps:
@@ -70,7 +78,7 @@ jobs:
           set -euo pipefail
           BIN="target/x86_64-unknown-linux-gnu/release/chat-server"
           echo "Required GLIBC versions:"
-          objdump -T "$BIN" | grep -oE 'GLIBC_[0-9]+\.[0-9]+' | sort -Vu | tail -n 10
+          (readelf --version-info "$BIN" | grep -oE 'GLIBC_[0-9]+(\.[0-9]+)+' | sort -Vu || true)
           STAGE="dist/chat-server-linux-x86_64"
           mkdir -p "$STAGE"
           cp "$BIN" "$STAGE/"
@@ -93,6 +101,9 @@ jobs:
     runs-on: ubuntu-latest
     container:
       image: ubuntu:22.04
+    defaults:
+      run:
+        shell: bash
     env:
       DEBIAN_FRONTEND: noninteractive
     steps:
@@ -141,7 +152,7 @@ jobs:
           set -euo pipefail
           BIN="target/x86_64-unknown-linux-gnu/release/chat-client"
           echo "Required GLIBC versions:"
-          objdump -T "$BIN" | grep -oE 'GLIBC_[0-9]+\.[0-9]+' | sort -Vu | tail -n 10
+          (readelf --version-info "$BIN" | grep -oE 'GLIBC_[0-9]+(\.[0-9]+)+' | sort -Vu || true)
           STAGE="dist/chat-client-linux-x86_64"
           mkdir -p "$STAGE"
           cp "$BIN" "$STAGE/"
@@ -196,10 +207,11 @@ jobs:
           if-no-files-found: error
 
   # ---------------------------------------------------------------------------
-  # 4. 客户端打包 - macOS Apple Silicon (M 系列芯片)
+  # 4. 客户端打包 - macOS Apple Silicon（仅手动勾选 build_macos 时触发）
   # ---------------------------------------------------------------------------
   build-client-macos:
     name: Client (macOS Apple Silicon)
+    if: github.event_name == 'workflow_dispatch' && inputs.build_macos == true
     runs-on: ${{ inputs.macos_runner || 'macos-15' }}
     steps:
       - name: Checkout repository
@@ -283,7 +295,7 @@ jobs:
           if-no-files-found: error
 
   # ---------------------------------------------------------------------------
-  # 5. 汇总校验并发布 GitHub Release（仅在推送 v* 标签时触发）
+  # 5. 汇总校验并发布 GitHub Release（仅在推送 v* 标签时触发，含 Linux/Windows）
   # ---------------------------------------------------------------------------
   release:
     name: Publish GitHub Release
@@ -291,7 +303,6 @@ jobs:
       - build-server-linux
       - build-client-linux
       - build-client-windows
-      - build-client-macos
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
