@@ -1,0 +1,258 @@
+name: Build & Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "手动构建版本号标识（仅用于产物与 Info.plist 版本号，不创建 Release）"
+        required: false
+        default: "0.1.0"
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # 1. 服务器端打包 (Linux x86_64) + 后端/P2P 自动化测试
+  # ---------------------------------------------------------------------------
+  build-server-linux:
+    name: Server (Linux x86_64)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-gnu
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: server-linux-x86_64
+
+      - name: Run protocol, P2P & server tests
+        run: cargo test --locked -p chat-protocol -p chat-p2p -p chat-server
+
+      - name: Build chat-server (release)
+        run: cargo build --release --locked --target x86_64-unknown-linux-gnu -p chat-server
+
+      - name: Package chat-server for Linux
+        shell: bash
+        run: |
+          set -euo pipefail
+          STAGE="dist/chat-server-linux-x86_64"
+          mkdir -p "$STAGE"
+          cp target/x86_64-unknown-linux-gnu/release/chat-server "$STAGE/"
+          cp README.md "$STAGE/"
+          chmod +x "$STAGE/chat-server"
+          tar -C dist -czf "dist/chat-server-linux-x86_64.tar.gz" "chat-server-linux-x86_64"
+
+      - name: Upload server artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: chat-server-linux-x86_64
+          path: dist/chat-server-linux-x86_64.tar.gz
+          if-no-files-found: error
+
+  # ---------------------------------------------------------------------------
+  # 2. GPUI 客户端三端打包 (Linux / Windows / macOS ARM64 & Intel)
+  # ---------------------------------------------------------------------------
+  build-client:
+    name: Client (${{ matrix.label }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: Linux x86_64
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            artifact: chat-client-linux-x86_64
+            platform: linux
+            ext: tar.gz
+          - label: Windows x86_64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            artifact: chat-client-windows-x86_64
+            platform: windows
+            ext: zip
+          - label: macOS Apple Silicon (arm64)
+            os: macos-latest
+            target: aarch64-apple-darwin
+            artifact: chat-client-macos-arm64
+            platform: macos
+            ext: dmg
+          - label: macOS Intel (x86_64)
+            os: macos-latest
+            target: x86_64-apple-darwin
+            artifact: chat-client-macos-x86_64
+            platform: macos
+            ext: dmg
+
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux GPUI build dependencies
+        if: matrix.platform == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential \
+            pkg-config \
+            cmake \
+            clang \
+            libssl-dev \
+            libxcb1-dev \
+            libxcb-render0-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev \
+            libx11-dev \
+            libx11-xcb-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libwayland-dev \
+            libfontconfig1-dev \
+            libfreetype6-dev \
+            libvulkan-dev \
+            libasound2-dev
+
+      - name: Setup Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: client-${{ matrix.target }}
+
+      - name: Build chat-client (release)
+        run: cargo build --release --locked --target ${{ matrix.target }} -p chat-client
+
+      # ---- Package Linux ----
+      - name: Package Linux client (.tar.gz)
+        if: matrix.platform == 'linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          STAGE="dist/${{ matrix.artifact }}"
+          mkdir -p "$STAGE"
+          cp "target/${{ matrix.target }}/release/chat-client" "$STAGE/"
+          cp README.md "$STAGE/"
+          chmod +x "$STAGE/chat-client"
+          tar -C dist -czf "dist/${{ matrix.artifact }}.tar.gz" "${{ matrix.artifact }}"
+
+      # ---- Package Windows ----
+      - name: Package Windows client (.zip)
+        if: matrix.platform == 'windows'
+        shell: pwsh
+        run: |
+          $stage = "dist/${{ matrix.artifact }}"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/chat-client.exe" "$stage/"
+          Copy-Item "README.md" "$stage/"
+          Compress-Archive -Path "$stage/*" -DestinationPath "dist/${{ matrix.artifact }}.zip" -Force
+
+      # ---- Package macOS (.app inside .dmg) ----
+      - name: Package macOS client (.dmg)
+        if: matrix.platform == 'macos'
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="${GITHUB_REF_NAME#v}"
+          if [[ "$GITHUB_REF_TYPE" != "tag" ]]; then
+            VERSION="${{ inputs.version || '0.1.0' }}"
+          fi
+
+          DMG_STAGE="dist/dmg-${{ matrix.artifact }}"
+          APP_DIR="$DMG_STAGE/ChatP2P.app"
+          mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
+
+          cp "target/${{ matrix.target }}/release/chat-client" "$APP_DIR/Contents/MacOS/chat-client"
+          chmod +x "$APP_DIR/Contents/MacOS/chat-client"
+
+          cat > "$APP_DIR/Contents/Info.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleDevelopmentRegion</key>
+            <string>zh_CN</string>
+            <key>CFBundleExecutable</key>
+            <string>chat-client</string>
+            <key>CFBundleIdentifier</key>
+            <string>com.chatp2p.desktop</string>
+            <key>CFBundleInfoDictionaryVersion</key>
+            <string>6.0</string>
+            <key>CFBundleName</key>
+            <string>微连 ChatP2P</string>
+            <key>CFBundleDisplayName</key>
+            <string>微连 ChatP2P</string>
+            <key>CFBundlePackageType</key>
+            <string>APPL</string>
+            <key>CFBundleShortVersionString</key>
+            <string>${VERSION}</string>
+            <key>CFBundleVersion</key>
+            <string>${VERSION}</string>
+            <key>LSMinimumSystemVersion</key>
+            <string>12.0</string>
+            <key>NSHighResolutionCapable</key>
+            <true/>
+          </dict>
+          </plist>
+          EOF
+
+          # Ad-hoc codesign so macOS Gatekeeper / local launch works cleanly
+          codesign --force --deep --sign - "$APP_DIR"
+
+          ln -s /Applications "$DMG_STAGE/Applications"
+          hdiutil create \
+            -volname "ChatP2P" \
+            -srcfolder "$DMG_STAGE" \
+            -ov \
+            -format UDZO \
+            "dist/${{ matrix.artifact }}.dmg"
+
+      - name: Upload client artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: dist/${{ matrix.artifact }}.${{ matrix.ext }}
+          if-no-files-found: error
+
+  # ---------------------------------------------------------------------------
+  # 3. 汇总校验并发布 GitHub Release（仅在推送 v* 标签时触发）
+  # ---------------------------------------------------------------------------
+  release:
+    name: Publish GitHub Release
+    needs: [build-server-linux, build-client]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        working-directory: release-assets
+        run: |
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: release-assets/*

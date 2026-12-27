@@ -109,3 +109,25 @@ cargo test --workspace -- --nocapture
 - 纯 Rust 自签名 Ed25519 X.509 证书与 QUIC TLS 1.3 指纹固定校验（正确指纹通过、伪造指纹拒绝）；
 - 双节点 `P2pEngine` 同时 UDP 打洞 + 512 KB QUIC 直连文件传输 + SHA-256 完整性校验 + 模拟 NAT 阻断拒绝；
 - 端到端全链路测试：真实 `chat-server`（SQLite + WebSocket + UDP STUN）+ 好友添加 + 普通聊天 + P2P 打洞直连传文件 + 阻断后仅文字消息可用。
+
+---
+
+## GitHub Actions 跨平台自动打包与发布
+
+工作流配置位于 `.github/workflows/release.yml`：
+
+- **服务器端（Linux）**：`chat-server-linux-x86_64.tar.gz`（已开启 `rusqlite` `bundled` 静态内嵌 SQLite，无额外动态库依赖）
+- **客户端（Linux / Windows / macOS 三端）**：
+  - `chat-client-linux-x86_64.tar.gz`
+  - `chat-client-windows-x86_64.zip`
+  - `chat-client-macos-arm64.dmg`（Apple Silicon，内含 `ChatP2P.app`）
+  - `chat-client-macos-x86_64.dmg`（Intel Mac，内含 `ChatP2P.app`）
+- **校验文件**：`SHA256SUMS.txt`
+
+### 触发方式
+1. **推送版本标签自动发布 Release**：
+   ```bash
+   git tag v0.1.0
+   git push origin v0.1.0
+   ```
+2. **手动触发构建**：在 GitHub 仓库的 **Actions -> Build & Release -> Run workflow** 点击触发，完成后可在页面直接下载各平台 Artifacts。
