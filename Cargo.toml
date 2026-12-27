@@ -1,0 +1,45 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/chat-protocol",
+    "crates/chat-p2p",
+    "crates/chat-server",
+    "crates/chat-client",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+authors = ["chat-p2p"]
+license = "MIT"
+
+[workspace.dependencies]
+anyhow = "1.0"
+axum = { version = "0.8.9", features = ["ws"] }
+bytes = "1.12"
+chrono = { version = "0.4.45", features = ["serde"] }
+dirs = "6.0"
+futures = "0.3.34"
+futures-util = "0.3.34"
+gpui-kit = "0.9.0"
+hex = "0.4.3"
+open = "5.4"
+quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-ring", "log"] }
+quinn-udp = "0.5.16"
+rand = "0.9"
+ring = "0.17.14"
+rusqlite = "0.32.1"
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10.9"
+thiserror = "2.0"
+tokio = { version = "1.54", features = ["full"] }
+tokio-tungstenite = "0.29.0"
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+uuid = { version = "1.29", features = ["v4", "serde"] }
+
+chat-protocol = { path = "crates/chat-protocol" }
+chat-p2p = { path = "crates/chat-p2p" }
+chat-server = { path = "crates/chat-server" }
