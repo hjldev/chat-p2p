@@ -117,25 +117,21 @@ cargo test --workspace -- --nocapture
 工作流配置位于 `.github/workflows/release.yml`：
 
 - **服务器端（Linux）**：`chat-server-linux-x86_64.tar.gz`（Ubuntu 22.04 容器构建，GLIBC ≤ 2.35，静态内嵌 SQLite）
-- **客户端（自动构建 Linux & Windows）**：
-  - `chat-client-linux-x86_64.tar.gz`（Ubuntu 22.04 容器构建，GLIBC ≤ 2.35）
-  - `chat-client-windows-x86_64.zip`
-- **macOS 客户端（按需手动构建）**：
-  - GitHub Actions 手动触发时勾选 `build_macos` 可生成 `chat-client-macos-arm64.dmg`；
-  - 或在本地 M 系列 Mac 一键打包（生成 `dist/ChatP2P.app` 与 `dist/chat-client-macos-arm64.dmg`）：
-    ```bash
-    ./scripts/package-macos.sh
-    ```
+- **客户端（Linux / Windows / macOS 三端自动构建）**：
+  - `chat-client-linux-x86_64.tar.gz`（Ubuntu 22.04 容器构建，GLIBC ≤ 2.35，含图标与桌面安装脚本）
+  - `chat-client-windows-x86_64.zip`（静态 CRT，免装 VC++ 运行库，内嵌图标）
+  - `chat-client-macos-arm64.dmg`（Apple Silicon M 系列芯片，内含 `ChatP2P.app` 与图标；本地亦可用 `./scripts/package-macos.sh` 一键打包）
 - **校验文件**：`SHA256SUMS.txt`
 
 ### 触发方式
-1. **推送版本标签自动发布 Release（`Build & Release`）**：
+1. **推送版本标签自动全平台发布 Release（`Build & Release`）**：
    ```bash
    git tag v0.1.0
    git push origin v0.1.0
    ```
-2. **手动单独构建某一端客户端**：在 GitHub 仓库 **Actions** 左侧栏分别点击并运行：
+2. **手动单独构建某一端**：在 GitHub 仓库 **Actions** 左侧栏分别点击并运行：
+   - **Build Server (Linux)**（`.github/workflows/build-server-linux.yml`）
    - **Build Client (Linux)**（`.github/workflows/build-client-linux.yml`）
    - **Build Client (Windows)**（`.github/workflows/build-client-windows.yml`）
    - **Build Client (macOS)**（`.github/workflows/build-client-macos.yml`）
-3. **手动全量构建**：运行 **Build & Release**（可按需勾选 `build_macos`），构建完成后直接下载 Artifacts。
+3. **手动全量构建**：运行 **Build & Release**，完成后直接下载四端 Artifacts。

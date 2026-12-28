@@ -213,15 +213,23 @@ impl ClientState {
     }
 
     pub fn add_notice(&mut self, peer_user_id: &str, text: impl Into<String>, is_warning: bool) {
-        let notice = SystemNotice {
-            text: text.into(),
-            is_warning,
-            created_at_ms: chrono::Utc::now().timestamp_millis(),
-        };
-        self.notices_by_peer
+        let text = text.into();
+        let now = chrono::Utc::now().timestamp_millis();
+        let list = self
+            .notices_by_peer
             .entry(peer_user_id.to_string())
-            .or_default()
-            .push(notice);
+            .or_default();
+        // Guard against duplicate back-to-back system notices within 2 seconds.
+        if let Some(last) = list.last() {
+            if last.text == text && (now - last.created_at_ms).abs() < 2_000 {
+                return;
+            }
+        }
+        list.push(SystemNotice {
+            text,
+            is_warning,
+            created_at_ms: now,
+        });
     }
 
     pub fn upsert_conversation_preview(

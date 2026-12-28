@@ -285,6 +285,16 @@ impl ChatApp {
         let Some(peer_id) = self.state.selected_chat_peer_id.clone() else {
             return;
         };
+        if matches!(
+            self.state.p2p_status_by_peer.get(&peer_id),
+            Some(PeerP2pStatus::Punching(_))
+        ) {
+            return;
+        }
+        self.state.p2p_status_by_peer.insert(
+            peer_id.clone(),
+            PeerP2pStatus::Punching("正在准备 P2P 连通性探测...".to_string()),
+        );
         self.backend.send(BackendCommand::ProbeP2p {
             peer_user_id: peer_id,
         });
@@ -393,6 +403,11 @@ impl ChatApp {
                 self.state.reconnecting = true;
                 self.state.reconnect_attempt = attempt;
                 self.state.reconnect_delay_secs = delay_secs;
+                for st in self.state.p2p_status_by_peer.values_mut() {
+                    if matches!(st, PeerP2pStatus::Punching(_)) {
+                        *st = PeerP2pStatus::Unknown;
+                    }
+                }
             }
             UiEvent::Toast { message, is_error } => {
                 self.state.toast = Some((message, is_error));

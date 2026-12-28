@@ -7,7 +7,7 @@ use chat_protocol::{
 };
 use futures::channel::mpsc as futures_mpsc;
 use futures_util::{SinkExt, StreamExt};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -231,6 +231,7 @@ async fn run_backend(
 
     let pending_sessions: Arc<Mutex<HashMap<String, PendingInitiatedSession>>> =
         Arc::new(Mutex::new(HashMap::new()));
+    let active_probes: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
     let current_user_id: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let current_server_host: Arc<Mutex<String>> = Arc::new(Mutex::new("127.0.0.1".to_string()));
     let (ws_in_tx, mut ws_in_rx) = tokio_mpsc::unbounded_channel::<WsIncoming>();
@@ -353,6 +354,7 @@ async fn run_backend(
                         reconnect_attempt = 0;
                         *current_user_id.lock().await = None;
                         pending_sessions.lock().await.clear();
+                        active_probes.lock().await.clear();
                     }
                     BackendCommand::SearchUsers { query } => {
                         if !send_ws_or_warn(&active_ws, ClientPacket::SearchUsers { query }, &ui_tx) {
@@ -407,14 +409,24 @@ async fn run_backend(
                     }
                     BackendCommand::ProbeP2p { peer_user_id } => {
                         let Some(ws_tx) = active_ws.as_ref().map(|w| w.out_tx.clone()) else {
+                            let _ = ui_tx.unbounded_send(UiEvent::PeerP2pStatusChanged {
+                                peer_user_id,
+                                status: PeerP2pStatus::Unknown,
+                            });
                             let _ = ui_tx.unbounded_send(UiEvent::Toast {
                                 message: "当前与服务器断开，正在自动重连，请稍候再试".to_string(),
                                 is_error: true,
                             });
                             continue;
                         };
+                        // Deduplicate concurrent probes for the same peer so a double-click
+                        // or rapid click never starts two overlapping NAT hole-punch sessions.
+                        if !active_probes.lock().await.insert(peer_user_id.clone()) {
+                            continue;
+                        }
                         let p2p_c = p2p.clone();
                         let pending_c = pending_sessions.clone();
+                        let probes_c = active_probes.clone();
                         let ui_c = ui_tx.clone();
                         tokio::spawn(async move {
                             let session_id = Uuid::new_v4().to_string();
@@ -432,15 +444,29 @@ async fn run_backend(
                                     my_nat: discovery.nat_type,
                                 },
                             );
-                            let _ = ws_tx.send(ClientPacket::P2pOffer {
-                                session_id: session_id.clone(),
-                                to_user_id: peer_user_id.clone(),
-                                purpose: P2pPurpose::ConnectivityProbe,
-                                candidates: discovery.candidates,
-                                cert_sha256: p2p_c.cert_sha256().to_string(),
-                                nat_type: discovery.nat_type,
-                            });
-                            spawn_signaling_timeout(pending_c, ui_c, session_id, peer_user_id, None);
+                            if ws_tx
+                                .send(ClientPacket::P2pOffer {
+                                    session_id: session_id.clone(),
+                                    to_user_id: peer_user_id.clone(),
+                                    purpose: P2pPurpose::ConnectivityProbe,
+                                    candidates: discovery.candidates,
+                                    cert_sha256: p2p_c.cert_sha256().to_string(),
+                                    nat_type: discovery.nat_type,
+                                })
+                                .is_err()
+                            {
+                                pending_c.lock().await.remove(&session_id);
+                                probes_c.lock().await.remove(&peer_user_id);
+                                return;
+                            }
+                            spawn_signaling_timeout(
+                                pending_c,
+                                Some(probes_c),
+                                ui_c,
+                                session_id,
+                                peer_user_id,
+                                None,
+                            );
                         });
                     }
                     BackendCommand::SendFile { peer_user_id, file_path } => {
@@ -525,6 +551,7 @@ async fn run_backend(
 
                             spawn_signaling_timeout(
                                 pending_c,
+                                None,
                                 ui_c,
                                 session_id,
                                 peer_user_id,
@@ -546,6 +573,8 @@ async fn run_backend(
                             old.shutdown();
                         }
                         *current_user_id.lock().await = None;
+                        pending_sessions.lock().await.clear();
+                        active_probes.lock().await.clear();
 
                         if saved_session.is_some() {
                             reconnect_attempt = reconnect_attempt.saturating_add(1);
@@ -596,6 +625,7 @@ async fn run_backend(
                             &active_ws,
                             &p2p,
                             &pending_sessions,
+                            &active_probes,
                             &current_user_id,
                             &current_server_host,
                             &ui_tx,
@@ -665,6 +695,8 @@ async fn run_backend(
                             old.shutdown();
                         }
                         *current_user_id.lock().await = None;
+                        pending_sessions.lock().await.clear();
+                        active_probes.lock().await.clear();
                         if saved_session.is_some() {
                             reconnect_attempt = reconnect_attempt.saturating_add(1);
                             let delay_secs = reconnect_backoff_secs(reconnect_attempt);
@@ -688,11 +720,13 @@ async fn run_backend(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_server_packet(
     pkt: ServerPacket,
     active_ws: &Option<ActiveWs>,
     p2p: &P2pEngine,
     pending_sessions: &Arc<Mutex<HashMap<String, PendingInitiatedSession>>>,
+    active_probes: &Arc<Mutex<HashSet<String>>>,
     current_user_id: &Arc<Mutex<Option<String>>>,
     current_server_host: &Arc<Mutex<String>>,
     ui_tx: &futures_mpsc::UnboundedSender<UiEvent>,
@@ -865,8 +899,9 @@ async fn handle_server_packet(
                     peer_user_id,
                     my_nat,
                 } => {
+                    let probes_c = active_probes.clone();
                     tokio::spawn(async move {
-                        match p2p_c
+                        let res = p2p_c
                             .probe_direct_connectivity(
                                 session_id,
                                 peer_user_id.clone(),
@@ -876,8 +911,9 @@ async fn handle_server_packet(
                                 cert_sha256,
                                 Duration::from_secs(22),
                             )
-                            .await
-                        {
+                            .await;
+                        probes_c.lock().await.remove(&peer_user_id);
+                        match res {
                             Ok(punched) => {
                                 let _ = ui_c.unbounded_send(UiEvent::SystemNotice {
                                     peer_user_id,
@@ -947,6 +983,9 @@ async fn handle_server_packet(
             reason,
         } => {
             let pending = pending_sessions.lock().await.remove(&session_id);
+            if matches!(pending, Some(PendingInitiatedSession::Probe { .. })) {
+                active_probes.lock().await.remove(&peer_user_id);
+            }
             let _ = ui_tx.unbounded_send(UiEvent::PeerP2pStatusChanged {
                 peer_user_id: peer_user_id.clone(),
                 status: PeerP2pStatus::Unreachable {
@@ -1112,6 +1151,7 @@ fn handle_p2p_event(ev: P2pEvent, ui_tx: &futures_mpsc::UnboundedSender<UiEvent>
 
 fn spawn_signaling_timeout(
     pending: Arc<Mutex<HashMap<String, PendingInitiatedSession>>>,
+    active_probes: Option<Arc<Mutex<HashSet<String>>>>,
     ui_tx: futures_mpsc::UnboundedSender<UiEvent>,
     session_id: String,
     peer_user_id: String,
@@ -1120,6 +1160,9 @@ fn spawn_signaling_timeout(
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_secs(10)).await;
         if pending.lock().await.remove(&session_id).is_some() {
+            if let Some(probes) = active_probes {
+                probes.lock().await.remove(&peer_user_id);
+            }
             let reason = "等待对方 P2P 打洞信令响应超时，无法建立直连".to_string();
             let _ = ui_tx.unbounded_send(UiEvent::PeerP2pStatusChanged {
                 peer_user_id: peer_user_id.clone(),

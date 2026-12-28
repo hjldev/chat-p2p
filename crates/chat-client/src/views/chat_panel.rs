@@ -10,7 +10,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants as _};
 use gpui_kit::component::input::Textarea;
 use gpui_kit::component::scroll::ScrollableElement;
-use gpui_kit::component::{Icon, Sizable as _};
+use gpui_kit::component::{Disableable as _, Icon, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -32,6 +32,7 @@ pub fn render_chat_panel(
         .get(&peer_id)
         .cloned()
         .unwrap_or(PeerP2pStatus::Unknown);
+    let is_punching = matches!(p2p_status, PeerP2pStatus::Punching(_));
     let timeline = app.state.merged_timeline(&peer_id);
     let nat_blocked = app.state.simulate_nat_block;
 
@@ -112,7 +113,13 @@ pub fn render_chat_panel(
                                         .ghost()
                                         .small()
                                         .icon(IconName::Radio)
-                                        .label("探测直连")
+                                        .loading(is_punching)
+                                        .disabled(is_punching)
+                                        .label(if is_punching {
+                                            "正在探测..."
+                                        } else {
+                                            "探测直连"
+                                        })
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.probe_current_peer_p2p(cx);
                                         })),
