@@ -61,9 +61,10 @@ async fn main() -> Result<()> {
     let server = chat_server::start_server(args.addr, args.stun_addr, &args.db).await?;
 
     tracing::info!(
-        "服务器启动成功！普通聊天 WebSocket: ws://{}/ws | P2P STUN UDP: {}",
+        "服务器启动成功！普通聊天 WebSocket: ws://{}/ws | P2P STUN UDP: {} (辅端口: {:?})",
         server.ws_addr,
-        server.stun_addr
+        server.stun_addr,
+        server.stun_alt_addr
     );
     tracing::info!("按 Ctrl+C 停止服务");
 

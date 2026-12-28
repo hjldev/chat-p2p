@@ -533,26 +533,42 @@ impl ChatApp {
             UiEvent::StunUpdated {
                 local_addr,
                 reflexive_addr,
+                nat_type,
             } => {
                 self.state.local_udp_addr = Some(local_addr);
                 if reflexive_addr.is_some() {
                     self.state.reflexive_addr = reflexive_addr;
+                }
+                if nat_type != chat_protocol::NatType::Unknown {
+                    self.state.local_nat_type = nat_type;
                 }
             }
             UiEvent::PeerP2pStatusChanged {
                 peer_user_id,
                 status,
             } => {
-                if let PeerP2pStatus::DirectReady { peer_addr, .. } = &status {
-                    if let Some(list) = self.state.transfers_by_peer.get_mut(&peer_user_id) {
-                        for item in list.iter_mut() {
-                            if matches!(item.status, FileTransferStatus::Punching) {
-                                item.status = FileTransferStatus::WaitingAccept {
-                                    peer_addr: *peer_addr,
-                                };
+                match &status {
+                    PeerP2pStatus::Punching(stage) => {
+                        if let Some(list) = self.state.transfers_by_peer.get_mut(&peer_user_id) {
+                            for item in list.iter_mut() {
+                                if matches!(item.status, FileTransferStatus::Punching(_)) {
+                                    item.status = FileTransferStatus::Punching(stage.clone());
+                                }
                             }
                         }
                     }
+                    PeerP2pStatus::DirectReady { peer_addr, .. } => {
+                        if let Some(list) = self.state.transfers_by_peer.get_mut(&peer_user_id) {
+                            for item in list.iter_mut() {
+                                if matches!(item.status, FileTransferStatus::Punching(_)) {
+                                    item.status = FileTransferStatus::WaitingAccept {
+                                        peer_addr: *peer_addr,
+                                    };
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
                 }
                 self.state
                     .p2p_status_by_peer

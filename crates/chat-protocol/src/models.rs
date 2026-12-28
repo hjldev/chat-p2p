@@ -102,6 +102,38 @@ pub enum CandidateKind {
     Loopback,
 }
 
+/// Detected NAT mapping behavior for this client's UDP socket.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum NatType {
+    #[default]
+    Unknown,
+    /// Endpoint-Independent Mapping (Cone NAT / Public IP): same external port for all targets.
+    Cone,
+    /// Symmetric NAT whose external port increments predictably across destinations.
+    SymmetricSequential { delta: i32 },
+    /// Symmetric NAT whose external port changes unpredictably across destinations.
+    SymmetricRandom,
+}
+
+impl NatType {
+    pub fn is_symmetric(&self) -> bool {
+        matches!(
+            self,
+            Self::SymmetricSequential { .. } | Self::SymmetricRandom
+        )
+    }
+
+    pub fn label_zh(&self) -> &'static str {
+        match self {
+            Self::Unknown => "未知 NAT",
+            Self::Cone => "锥型 NAT (易直连)",
+            Self::SymmetricSequential { .. } => "对称型 NAT-递增 (支持预测穿透)",
+            Self::SymmetricRandom => "对称型 NAT-随机 (支持撞洞穿透)",
+        }
+    }
+}
+
 /// Format byte sizes in a human-readable way (e.g. `12.4 MB`).
 pub fn format_bytes(bytes: u64) -> String {
     const KB: f64 = 1024.0;

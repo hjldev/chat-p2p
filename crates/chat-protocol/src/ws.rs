@@ -1,6 +1,6 @@
 use crate::models::{
-    CandidateAddr, ChatMessage, ConversationSummary, FriendInfo, FriendRequestItem, P2pPurpose,
-    UserProfile,
+    CandidateAddr, ChatMessage, ConversationSummary, FriendInfo, FriendRequestItem, NatType,
+    P2pPurpose, UserProfile,
 };
 use serde::{Deserialize, Serialize};
 
@@ -48,6 +48,8 @@ pub enum ClientPacket {
         purpose: P2pPurpose,
         candidates: Vec<CandidateAddr>,
         cert_sha256: String,
+        #[serde(default)]
+        nat_type: NatType,
     },
     /// Responder's signaling reply containing its own STUN/LAN candidates & TLS cert fingerprint.
     P2pAnswer {
@@ -55,6 +57,8 @@ pub enum ClientPacket {
         to_user_id: String,
         candidates: Vec<CandidateAddr>,
         cert_sha256: String,
+        #[serde(default)]
+        nat_type: NatType,
     },
     /// Notify peer/server that P2P hole punching was declined or failed locally.
     P2pAbort {
@@ -73,6 +77,8 @@ pub enum ServerPacket {
     AuthOk {
         user: UserProfile,
         stun_port: u16,
+        #[serde(default)]
+        stun_alt_port: Option<u16>,
     },
     AuthError {
         message: String,
@@ -116,6 +122,8 @@ pub enum ServerPacket {
         purpose: P2pPurpose,
         candidates: Vec<CandidateAddr>,
         cert_sha256: String,
+        #[serde(default)]
+        nat_type: NatType,
     },
     /// Synchronized signal telling the initiator that the peer answered and both should punch NOW.
     P2pPeerAnswer {
@@ -123,6 +131,8 @@ pub enum ServerPacket {
         from_user_id: String,
         candidates: Vec<CandidateAddr>,
         cert_sha256: String,
+        #[serde(default)]
+        nat_type: NatType,
     },
     /// P2P signaling could not proceed (e.g. peer offline, not friends, or aborted).
     P2pSignalingFailed {

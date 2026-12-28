@@ -1,6 +1,6 @@
 use chat_p2p::transfer::compute_file_sha256;
 use chat_p2p::{P2pEngine, P2pEvent};
-use chat_protocol::{ClientPacket, P2pPurpose, ServerPacket};
+use chat_protocol::{ClientPacket, NatType, P2pPurpose, ServerPacket};
 use futures_util::{SinkExt, StreamExt};
 use std::time::Duration;
 use tokio_tungstenite::tungstenite::Message;
@@ -79,7 +79,9 @@ async fn end_to_end_wechat_business_and_p2p_file_transfer() {
     )
     .await;
     let alice_id = match recv_matching(&mut ws_a, |p| matches!(p, ServerPacket::AuthOk { .. })).await {
-        ServerPacket::AuthOk { user, stun_port } => {
+        ServerPacket::AuthOk {
+            user, stun_port, ..
+        } => {
             assert_eq!(stun_port, stun_addr.port());
             user.id
         }
@@ -193,6 +195,7 @@ async fn end_to_end_wechat_business_and_p2p_file_transfer() {
             },
             candidates: cand_a,
             cert_sha256: p2p_a.cert_sha256().to_string(),
+            nat_type: NatType::Cone,
         },
     )
     .await;
@@ -211,6 +214,7 @@ async fn end_to_end_wechat_business_and_p2p_file_transfer() {
             to_user_id: alice_id.clone(),
             candidates: cand_b,
             cert_sha256: p2p_b.cert_sha256().to_string(),
+            nat_type: NatType::Cone,
         },
     )
     .await;
@@ -248,6 +252,8 @@ async fn end_to_end_wechat_business_and_p2p_file_transfer() {
                     tid,
                     aid,
                     bid,
+                    NatType::Cone,
+                    NatType::Cone,
                     b_cands_seen,
                     b_cert,
                     path,
@@ -291,6 +297,8 @@ async fn end_to_end_wechat_business_and_p2p_file_transfer() {
             tid_fail.clone(),
             alice_id.clone(),
             bob_id.clone(),
+            NatType::Cone,
+            NatType::Cone,
             cand_b_blocked,
             p2p_b.cert_sha256().to_string(),
             src_file,

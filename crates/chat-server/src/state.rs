@@ -10,6 +10,7 @@ pub type ClientTx = mpsc::UnboundedSender<ServerPacket>;
 pub struct AppState {
     pub db: Arc<Database>,
     pub stun_port: u16,
+    pub stun_alt_port: Option<u16>,
     /// Online users keyed by `user_id` -> `(conn_id, tx)` so re-logins replace stale handles cleanly.
     online: Arc<RwLock<HashMap<String, (u64, ClientTx)>>>,
     /// Broadcast signal fired on server shutdown to promptly close active WebSocket streams.
@@ -17,11 +18,12 @@ pub struct AppState {
 }
 
 impl AppState {
-    pub fn new(db: Database, stun_port: u16) -> Self {
+    pub fn new(db: Database, stun_port: u16, stun_alt_port: Option<u16>) -> Self {
         let (shutdown_tx, _) = broadcast::channel(4);
         Self {
             db: Arc::new(db),
             stun_port,
+            stun_alt_port,
             online: Arc::new(RwLock::new(HashMap::new())),
             shutdown_tx,
         }

@@ -6,16 +6,21 @@ pub mod transfer;
 
 use anyhow::{Context, Result, anyhow};
 use cert::{P2P_SERVER_NAME, PeerIdentity, build_pinned_client_config};
-use chat_protocol::{CandidateAddr, UdpControlPacket};
+use chat_protocol::{
+    CandidateAddr, NatType, UdpControlPacket, decode_rfc5389_stun_response, session_id_to_bytes,
+};
 use mux_socket::MuxUdpSocket;
-use punch::{PunchFeedback, PunchSessionMap, PunchSuccess, run_udp_hole_punch};
-use std::collections::HashMap;
+use punch::{
+    PunchFeedback, PunchParams, PunchSessionMap, PunchStrategy, PunchSuccess,
+    run_progressive_hole_punch,
+};
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
-use stun::{StunWaiterMap, gather_candidates};
+use stun::{DiscoveryResult, Rfc5389WaiterMap, StunWaiterMap, gather_candidates_and_nat};
 use tokio::net::UdpSocket;
 use tokio::sync::{Mutex, RwLock, mpsc, oneshot};
 use transfer::{
@@ -26,10 +31,16 @@ use transfer::{
 /// Events emitted by the P2P engine to the chat client / UI layer.
 #[derive(Debug, Clone)]
 pub enum P2pEvent {
-    /// Reflexive NAT address updated from STUN.
+    /// Reflexive NAT address & detected NAT type updated from STUN.
     StunUpdated {
         reflexive_addr: Option<SocketAddr>,
         local_addr: SocketAddr,
+        nat_type: NatType,
+    },
+    /// Live progress update during multi-phase NAT traversal (Direct -> Port Prediction -> Birthday).
+    PunchProgress {
+        peer_user_id: String,
+        stage: String,
     },
     /// A direct P2P QUIC link was established with a peer (after NAT hole punching).
     DirectLinkEstablished {
@@ -37,6 +48,7 @@ pub enum P2pEvent {
         peer_user_id: String,
         peer_addr: SocketAddr,
         rtt_ms: u32,
+        strategy: PunchStrategy,
     },
     /// Incoming file transfer offer received over a VERIFIED direct P2P QUIC connection.
     IncomingFileOffer {
@@ -92,7 +104,11 @@ struct P2pInner {
     endpoint: quinn::Endpoint,
     identity: PeerIdentity,
     stun_server: RwLock<Option<SocketAddr>>,
+    stun_alt_server: RwLock<Option<SocketAddr>>,
+    enable_public_stun: AtomicBool,
+    last_nat_type: RwLock<NatType>,
     stun_waiters: StunWaiterMap,
+    rfc5389_waiters: Rfc5389WaiterMap,
     punch_sessions: PunchSessionMap,
     simulate_nat_block: Arc<AtomicBool>,
     downloads_dir: PathBuf,
@@ -109,6 +125,17 @@ impl P2pEngine {
         stun_server: Option<SocketAddr>,
         downloads_dir: PathBuf,
     ) -> Result<(Self, mpsc::UnboundedReceiver<P2pEvent>)> {
+        Self::start_with_options(bind_addr, stun_server, None, true, None, downloads_dir)
+    }
+
+    pub(crate) fn start_with_options(
+        bind_addr: SocketAddr,
+        stun_server: Option<SocketAddr>,
+        stun_alt_server: Option<SocketAddr>,
+        enable_public_stun: bool,
+        cone_pinholes: Option<Arc<std::sync::Mutex<HashSet<SocketAddr>>>>,
+        downloads_dir: PathBuf,
+    ) -> Result<(Self, mpsc::UnboundedReceiver<P2pEvent>)> {
         let std_sock = std::net::UdpSocket::bind(bind_addr)
             .with_context(|| format!("bind P2P UDP socket at {bind_addr}"))?;
         std_sock.set_nonblocking(true)?;
@@ -120,11 +147,15 @@ impl P2pEngine {
 
         let (ctrl_tx, ctrl_rx) = mpsc::unbounded_channel();
         let simulate_nat_block = Arc::new(AtomicBool::new(false));
-        let mux = Arc::new(MuxUdpSocket::new(
+        let mut mux_raw = MuxUdpSocket::new(
             socket.clone(),
             ctrl_tx,
             simulate_nat_block.clone(),
-        ));
+        );
+        if let Some(pinholes) = cone_pinholes {
+            mux_raw = mux_raw.with_cone_pinholes(pinholes);
+        }
+        let mux = Arc::new(mux_raw);
 
         let endpoint = quinn::Endpoint::new_with_abstract_socket(
             quinn::EndpointConfig::default(),
@@ -142,7 +173,11 @@ impl P2pEngine {
             endpoint,
             identity,
             stun_server: RwLock::new(stun_server),
+            stun_alt_server: RwLock::new(stun_alt_server),
+            enable_public_stun: AtomicBool::new(enable_public_stun),
+            last_nat_type: RwLock::new(NatType::Unknown),
             stun_waiters: Arc::new(Mutex::new(HashMap::new())),
+            rfc5389_waiters: Arc::new(Mutex::new(HashMap::new())),
             punch_sessions: Arc::new(Mutex::new(HashMap::new())),
             simulate_nat_block,
             downloads_dir,
@@ -165,8 +200,27 @@ impl P2pEngine {
         &self.inner.identity.cert_sha256
     }
 
+    pub async fn set_stun_servers(
+        &self,
+        primary: Option<SocketAddr>,
+        alt: Option<SocketAddr>,
+    ) {
+        *self.inner.stun_server.write().await = primary;
+        *self.inner.stun_alt_server.write().await = alt;
+    }
+
     pub async fn set_stun_server(&self, stun_server: Option<SocketAddr>) {
         *self.inner.stun_server.write().await = stun_server;
+    }
+
+    pub fn set_public_stun_enabled(&self, enabled: bool) {
+        self.inner
+            .enable_public_stun
+            .store(enabled, Ordering::Relaxed);
+    }
+
+    pub async fn last_nat_type(&self) -> NatType {
+        *self.inner.last_nat_type.read().await
     }
 
     /// Enable or disable simulated Symmetric NAT / firewall UDP block (for testing fallback).
@@ -180,79 +234,317 @@ impl P2pEngine {
         self.inner.simulate_nat_block.load(Ordering::Relaxed)
     }
 
-    /// Discover our STUN reflexive public address + local LAN + loopback candidates.
-    pub async fn discover_candidates(&self) -> Vec<CandidateAddr> {
+    /// Discover our STUN reflexive public address, NAT type, and local LAN/loopback candidates.
+    pub async fn discover_candidates_and_nat(&self) -> DiscoveryResult {
         let stun_server = *self.inner.stun_server.read().await;
-        let (candidates, reflexive) = gather_candidates(
+        let stun_alt_server = *self.inner.stun_alt_server.read().await;
+        let enable_public = self.inner.enable_public_stun.load(Ordering::Relaxed);
+
+        let res = gather_candidates_and_nat(
             &self.inner.socket,
             stun_server,
+            stun_alt_server,
+            enable_public,
             &self.inner.stun_waiters,
-            Duration::from_millis(600),
+            &self.inner.rfc5389_waiters,
+            Duration::from_millis(2_000),
         )
         .await;
+
+        if res.nat_type != NatType::Unknown {
+            *self.inner.last_nat_type.write().await = res.nat_type;
+        }
+        let nat_type = if res.nat_type != NatType::Unknown {
+            res.nat_type
+        } else {
+            *self.inner.last_nat_type.read().await
+        };
+
         let _ = self.inner.event_tx.send(P2pEvent::StunUpdated {
-            reflexive_addr: reflexive,
+            reflexive_addr: res.reflexive_addr,
             local_addr: self.inner.local_addr,
+            nat_type,
         });
-        candidates
+
+        DiscoveryResult {
+            candidates: res.candidates,
+            reflexive_addr: res.reflexive_addr,
+            nat_type,
+        }
     }
 
-    /// Run simultaneous UDP hole punching toward `peer_candidates`.
+    /// Convenience wrapper returning only candidate addresses (backwards-compatible).
+    pub async fn discover_candidates(&self) -> Vec<CandidateAddr> {
+        self.discover_candidates_and_nat().await.candidates
+    }
+
+    /// Run 3-phase progressive UDP hole punching toward `peer_candidates`.
+    pub async fn punch_hole_progressive(
+        &self,
+        peer_user_id: String,
+        params: PunchParams,
+    ) -> Result<PunchSuccess, String> {
+        let event_tx = self.inner.event_tx.clone();
+        run_progressive_hole_punch(
+            self.inner.socket.clone(),
+            self.inner.punch_sessions.clone(),
+            self.inner.simulate_nat_block.clone(),
+            params,
+            move |stage| {
+                let _ = event_tx.send(P2pEvent::PunchProgress {
+                    peer_user_id: peer_user_id.clone(),
+                    stage,
+                });
+            },
+        )
+        .await
+    }
+
+    /// Responder-side hole punching:
+    /// Runs 3-phase hole punch; if Phase 2/3 succeeded on an ephemeral Birthday-Attack socket,
+    /// binds a session-scoped QUIC Server `Endpoint` to THAT exact winning socket FIRST and
+    /// then sends confirming `PunchPong` packets so the remote dialer's QUIC Initial lands
+    /// cleanly on an already-listening endpoint!
+    pub async fn respond_hole_punch(
+        &self,
+        session_id: &str,
+        peer_user_id: String,
+        my_nat: NatType,
+        peer_nat: NatType,
+        peer_candidates: Vec<CandidateAddr>,
+        timeout: Duration,
+    ) -> Result<PunchSuccess, String> {
+        let params = PunchParams::standard(
+            session_id.to_string(),
+            my_nat,
+            peer_nat,
+            peer_candidates,
+            false,
+            timeout,
+        );
+        self.respond_hole_punch_with_params(peer_user_id, params)
+            .await
+    }
+
+    pub async fn respond_hole_punch_with_params(
+        &self,
+        peer_user_id: String,
+        params: PunchParams,
+    ) -> Result<PunchSuccess, String> {
+        let sid_bytes = session_id_to_bytes(&params.session_id);
+        let punched = self.punch_hole_progressive(peer_user_id, params).await?;
+
+        if let Some(win_sock) = punched.winning_socket.clone() {
+            // Attach a session QUIC acceptor BEFORE notifying peer with PunchPong!
+            let (ep, ctrl_handle) = self
+                .create_ephemeral_quic_endpoint(win_sock.clone())
+                .map_err(|e| format!("在命中端口上初始化 QUIC 服务端失败: {e}"))?;
+
+            let inner = self.inner.clone();
+            tokio::spawn(async move {
+                let accept_res = tokio::time::timeout(Duration::from_secs(15), ep.accept()).await;
+                if let Ok(Some(incoming)) = accept_res {
+                    if let Ok(conn) = incoming.await {
+                        let peer_addr = conn.remote_address();
+                        while let Ok((send, recv)) = conn.accept_bi().await {
+                            let inner_stream = inner.clone();
+                            tokio::spawn(async move {
+                                handle_incoming_stream(inner_stream, peer_addr, send, recv).await;
+                            });
+                        }
+                    }
+                }
+                // Keep endpoint alive briefly for final close frames, then clean up.
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                ep.close(0u32.into(), b"session-end");
+                ctrl_handle.abort();
+            });
+
+            // Now send 4 staggered PunchPongs from the winning socket so the dialer starts QUIC!
+            let peer_addr = punched.peer_addr;
+            tokio::spawn(async move {
+                for i in 0..4 {
+                    let pong = UdpControlPacket::PunchPong {
+                        session_id: sid_bytes,
+                        nonce: rand::random(),
+                        observed_addr: peer_addr,
+                    }
+                    .encode();
+                    let _ = win_sock.send_to(&pong, peer_addr).await;
+                    if i < 3 {
+                        tokio::time::sleep(Duration::from_millis(35)).await;
+                    }
+                }
+            });
+        } else {
+            // Main socket won; send a couple confirming PunchPongs just in case.
+            let main_sock = self.inner.socket.clone();
+            let peer_addr = punched.peer_addr;
+            tokio::spawn(async move {
+                for i in 0..2 {
+                    let pong = UdpControlPacket::PunchPong {
+                        session_id: sid_bytes,
+                        nonce: rand::random(),
+                        observed_addr: peer_addr,
+                    }
+                    .encode();
+                    let _ = main_sock.send_to(&pong, peer_addr).await;
+                    if i == 0 {
+                        tokio::time::sleep(Duration::from_millis(35)).await;
+                    }
+                }
+            });
+        }
+
+        Ok(punched)
+    }
+
+    /// Backwards-compatible simple hole punch helper (used in unit tests).
     pub async fn punch_hole(
         &self,
         session_id: &str,
         peer_candidates: &[CandidateAddr],
         timeout: Duration,
     ) -> Result<PunchSuccess, String> {
-        run_udp_hole_punch(
-            self.inner.socket.clone(),
-            self.inner.punch_sessions.clone(),
-            self.inner.simulate_nat_block.clone(),
+        let my_nat = self.last_nat_type().await;
+        self.respond_hole_punch(
             session_id,
-            peer_candidates,
+            String::new(),
+            my_nat,
+            NatType::Unknown,
+            peer_candidates.to_vec(),
             timeout,
         )
         .await
     }
 
-    /// Establish a direct, TLS-pinned QUIC connection to a hole-punched peer address.
-    pub async fn connect_direct_quic(
+    /// Establish a direct, TLS-pinned QUIC connection to a hole-punched peer address
+    /// using either the main endpoint or a winning ephemeral Birthday-Attack socket.
+    async fn connect_direct_quic_on(
         &self,
-        peer_addr: SocketAddr,
+        punched: &PunchSuccess,
         peer_cert_sha256: &str,
         timeout: Duration,
-    ) -> Result<quinn::Connection> {
+    ) -> Result<(quinn::Connection, Option<(quinn::Endpoint, tokio::task::JoinHandle<()>)>)> {
         if self.is_simulate_nat_block() {
             return Err(anyhow!("本地已启用模拟无法直连（对称型 NAT 阻断）"));
         }
         let client_cfg = build_pinned_client_config(peer_cert_sha256)?;
-        let connecting = self
-            .inner
-            .endpoint
-            .connect_with(client_cfg, peer_addr, P2P_SERVER_NAME)
-            .context("initiate QUIC connection")?;
-        let conn = tokio::time::timeout(timeout, connecting)
-            .await
-            .map_err(|_| anyhow!("P2P QUIC 握手超时，无法直连"))?
-            .context("P2P QUIC 握手失败")?;
-        Ok(conn)
+
+        if let Some(win_sock) = punched.winning_socket.clone() {
+            let (ep, ctrl_handle) = self.create_ephemeral_quic_endpoint(win_sock)?;
+            let connecting = ep
+                .connect_with(client_cfg, punched.peer_addr, P2P_SERVER_NAME)
+                .context("initiate ephemeral QUIC connection")?;
+            let conn = tokio::time::timeout(timeout, connecting)
+                .await
+                .map_err(|_| {
+                    ctrl_handle.abort();
+                    anyhow!("P2P QUIC 握手超时，无法直连")
+                })?
+                .map_err(|e| {
+                    ctrl_handle.abort();
+                    anyhow!("P2P QUIC 握手失败: {e}")
+                })?;
+            Ok((conn, Some((ep, ctrl_handle))))
+        } else {
+            let connecting = self
+                .inner
+                .endpoint
+                .connect_with(client_cfg, punched.peer_addr, P2P_SERVER_NAME)
+                .context("initiate QUIC connection")?;
+            let conn = tokio::time::timeout(timeout, connecting)
+                .await
+                .map_err(|_| anyhow!("P2P QUIC 握手超时，无法直连"))?
+                .context("P2P QUIC 握手失败")?;
+            Ok((conn, None))
+        }
     }
 
-    /// Run a full direct connectivity probe (hole punch + QUIC TLS handshake + Probe round-trip).
+    fn create_ephemeral_quic_endpoint(
+        &self,
+        socket: Arc<UdpSocket>,
+    ) -> Result<(quinn::Endpoint, tokio::task::JoinHandle<()>)> {
+        let server_config = self.inner.identity.build_quinn_server_config()?;
+        let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel::<(SocketAddr, Vec<u8>)>();
+        let mux = Arc::new(MuxUdpSocket::new(
+            socket.clone(),
+            ctrl_tx,
+            self.inner.simulate_nat_block.clone(),
+        ));
+        let ep = quinn::Endpoint::new_with_abstract_socket(
+            quinn::EndpointConfig::default(),
+            Some(server_config),
+            mux,
+            Arc::new(quinn::TokioRuntime),
+        )
+        .context("bind ephemeral Quinn endpoint to winning UDP socket")?;
+
+        // Keep replying PunchPong on this socket during the brief QUIC handshake transition.
+        let sim_block = self.inner.simulate_nat_block.clone();
+        let ctrl_handle = tokio::spawn(async move {
+            while let Some((src, data)) = ctrl_rx.recv().await {
+                if sim_block.load(Ordering::Relaxed) {
+                    continue;
+                }
+                if let Ok(UdpControlPacket::PunchPing { session_id, nonce }) =
+                    UdpControlPacket::decode(&data)
+                {
+                    let pong = UdpControlPacket::PunchPong {
+                        session_id,
+                        nonce,
+                        observed_addr: src,
+                    }
+                    .encode();
+                    let _ = socket.send_to(&pong, src).await;
+                }
+            }
+        });
+
+        Ok((ep, ctrl_handle))
+    }
+
+    /// Run a full direct connectivity probe (3-phase hole punch + QUIC TLS handshake + Probe round-trip).
+    #[allow(clippy::too_many_arguments)]
     pub async fn probe_direct_connectivity(
         &self,
         session_id: String,
         peer_user_id: String,
+        my_nat: NatType,
+        peer_nat: NatType,
         peer_candidates: Vec<CandidateAddr>,
         peer_cert_sha256: String,
         timeout: Duration,
     ) -> Result<PunchSuccess, String> {
+        let params = PunchParams::standard(
+            session_id.clone(),
+            my_nat,
+            peer_nat,
+            peer_candidates,
+            true,
+            timeout,
+        );
+        self.probe_direct_connectivity_with_params(
+            peer_user_id,
+            params,
+            peer_cert_sha256,
+        )
+        .await
+    }
+
+    pub async fn probe_direct_connectivity_with_params(
+        &self,
+        peer_user_id: String,
+        params: PunchParams,
+        peer_cert_sha256: String,
+    ) -> Result<PunchSuccess, String> {
+        let session_id = params.session_id.clone();
         let punched = self
-            .punch_hole(&session_id, &peer_candidates, timeout)
+            .punch_hole_progressive(peer_user_id.clone(), params)
             .await?;
 
-        let conn = self
-            .connect_direct_quic(punched.peer_addr, &peer_cert_sha256, Duration::from_secs(3))
+        let (conn, ephemeral_guard) = self
+            .connect_direct_quic_on(&punched, &peer_cert_sha256, Duration::from_secs(4))
             .await
             .map_err(|e| format!("UDP 打洞后 QUIC 直连验证失败: {e}"))?;
 
@@ -271,12 +563,18 @@ impl P2pEngine {
         send.finish().ok();
 
         let reply: DirectStreamReply = tokio::time::timeout(
-            Duration::from_secs(3),
+            Duration::from_secs(4),
             read_json_frame(&mut recv),
         )
         .await
         .map_err(|_| "等待对方直连探测确认超时".to_string())?
         .map_err(|e| format!("解析直连探测响应失败: {e}"))?;
+
+        conn.close(0u32.into(), b"probe-ok");
+        if let Some((ep, ctrl)) = ephemeral_guard {
+            ep.close(0u32.into(), b"probe-ok");
+            ctrl.abort();
+        }
 
         match reply {
             DirectStreamReply::ProbeOk => {
@@ -285,8 +583,8 @@ impl P2pEngine {
                     peer_user_id,
                     peer_addr: punched.peer_addr,
                     rtt_ms: punched.rtt_ms,
+                    strategy: punched.strategy,
                 });
-                conn.close(0u32.into(), b"probe-ok");
                 Ok(punched)
             }
             _ => Err("对方未确认直连探测".to_string()),
@@ -294,8 +592,8 @@ impl P2pEngine {
     }
 
     /// Execute the sender side of a P2P direct file transfer:
-    /// 1. Simultaneous UDP hole punch
-    /// 2. Verified pinned-cert QUIC direct handshake
+    /// 1. 3-phase progressive UDP hole punch (Direct -> Port Prediction -> Birthday Attack)
+    /// 2. Verified pinned-cert QUIC direct handshake (reusing winning socket!)
     /// 3. Offer file metadata over QUIC stream -> wait for receiver Accept/Reject
     /// 4. Stream file directly P2P (zero bytes through server!) -> verify receiver SHA-256 ack
     #[allow(clippy::too_many_arguments)]
@@ -305,6 +603,8 @@ impl P2pEngine {
         transfer_id: String,
         from_user_id: String,
         peer_user_id: String,
+        my_nat: NatType,
+        peer_nat: NatType,
         peer_candidates: Vec<CandidateAddr>,
         peer_cert_sha256: String,
         file_path: PathBuf,
@@ -313,8 +613,44 @@ impl P2pEngine {
         file_sha256: String,
         punch_timeout: Duration,
     ) {
+        let params = PunchParams::standard(
+            session_id,
+            my_nat,
+            peer_nat,
+            peer_candidates,
+            true,
+            punch_timeout,
+        );
+        self.send_file_direct_with_params(
+            transfer_id,
+            from_user_id,
+            peer_user_id,
+            params,
+            peer_cert_sha256,
+            file_path,
+            file_name,
+            file_size,
+            file_sha256,
+        )
+        .await;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn send_file_direct_with_params(
+        &self,
+        transfer_id: String,
+        from_user_id: String,
+        peer_user_id: String,
+        params: PunchParams,
+        peer_cert_sha256: String,
+        file_path: PathBuf,
+        file_name: String,
+        file_size: u64,
+        file_sha256: String,
+    ) {
+        let session_id = params.session_id.clone();
         let punched = match self
-            .punch_hole(&session_id, &peer_candidates, punch_timeout)
+            .punch_hole_progressive(peer_user_id.clone(), params)
             .await
         {
             Ok(p) => p,
@@ -328,8 +664,8 @@ impl P2pEngine {
             }
         };
 
-        let conn = match self
-            .connect_direct_quic(punched.peer_addr, &peer_cert_sha256, Duration::from_secs(4))
+        let (conn, ephemeral_guard) = match self
+            .connect_direct_quic_on(&punched, &peer_cert_sha256, Duration::from_secs(5))
             .await
         {
             Ok(c) => c,
@@ -348,7 +684,18 @@ impl P2pEngine {
             peer_user_id: peer_user_id.clone(),
             peer_addr: punched.peer_addr,
             rtt_ms: punched.rtt_ms,
+            strategy: punched.strategy,
         });
+
+        let finish_cleanup = |conn: quinn::Connection,
+                              ep_guard: Option<(quinn::Endpoint, tokio::task::JoinHandle<()>)>,
+                              reason: &'static [u8]| {
+            conn.close(0u32.into(), reason);
+            if let Some((ep, ctrl)) = ep_guard {
+                ep.close(0u32.into(), reason);
+                ctrl.abort();
+            }
+        };
 
         let (mut send, mut recv) = match conn.open_bi().await {
             Ok(s) => s,
@@ -358,6 +705,7 @@ impl P2pEngine {
                     peer_user_id,
                     reason: format!("创建 QUIC 文件流失败: {e}"),
                 });
+                finish_cleanup(conn, ephemeral_guard, b"open-err");
                 return;
             }
         };
@@ -376,6 +724,7 @@ impl P2pEngine {
                 peer_user_id,
                 reason: format!("发送文件元数据失败: {e}"),
             });
+            finish_cleanup(conn, ephemeral_guard, b"hdr-err");
             return;
         }
 
@@ -393,6 +742,7 @@ impl P2pEngine {
                     peer_user_id,
                     reason: format!("等待对方确认时连接中断: {e}"),
                 });
+                finish_cleanup(conn, ephemeral_guard, b"reply-err");
                 return;
             }
             Err(_) => {
@@ -401,6 +751,7 @@ impl P2pEngine {
                     peer_user_id,
                     reason: "对方长时间未响应文件接收请求，传输已取消".to_string(),
                 });
+                finish_cleanup(conn, ephemeral_guard, b"timeout");
                 return;
             }
         };
@@ -418,7 +769,7 @@ impl P2pEngine {
                     peer_user_id,
                     reason,
                 });
-                conn.close(0u32.into(), b"rejected");
+                finish_cleanup(conn, ephemeral_guard, b"rejected");
                 return;
             }
             DirectStreamReply::ProbeOk => {
@@ -427,6 +778,7 @@ impl P2pEngine {
                     peer_user_id,
                     reason: "协议响应不匹配".to_string(),
                 });
+                finish_cleanup(conn, ephemeral_guard, b"proto-err");
                 return;
             }
         }
@@ -450,11 +802,17 @@ impl P2pEngine {
                 peer_user_id,
                 reason: format!("直连发送文件中断: {e}"),
             });
+            finish_cleanup(conn, ephemeral_guard, b"stream-err");
             return;
         }
 
         // Wait for receiver's SHA-256 verification ack.
-        match tokio::time::timeout(Duration::from_secs(30), read_json_frame::<TransferCompleteAck>(&mut recv)).await {
+        match tokio::time::timeout(
+            Duration::from_secs(30),
+            read_json_frame::<TransferCompleteAck>(&mut recv),
+        )
+        .await
+        {
             Ok(Ok(ack)) if ack.verified => {
                 let _ = self.inner.event_tx.send(P2pEvent::TransferCompleted {
                     transfer_id,
@@ -485,7 +843,7 @@ impl P2pEngine {
             }
         }
 
-        conn.close(0u32.into(), b"done");
+        finish_cleanup(conn, ephemeral_guard, b"done");
     }
 
     /// Resolve a receiver's Accept / Reject button click for an incoming direct file offer.
@@ -501,6 +859,15 @@ impl P2pEngine {
         let inner = self.inner.clone();
         tokio::spawn(async move {
             while let Some((src, data)) = ctrl_rx.recv().await {
+                // 1. Check RFC 5389 public STUN responses first.
+                if let Some((tx_id, observed_addr)) = decode_rfc5389_stun_response(&data) {
+                    if let Some(waiter) = inner.rfc5389_waiters.lock().await.remove(&tx_id) {
+                        let _ = waiter.send(observed_addr);
+                    }
+                    continue;
+                }
+
+                // 2. Otherwise decode our custom CP2P control frames.
                 let Ok(pkt) = UdpControlPacket::decode(&data) else {
                     continue;
                 };
@@ -516,7 +883,6 @@ impl P2pEngine {
                     }
                     UdpControlPacket::PunchPing { session_id, nonce } => {
                         if inner.simulate_nat_block.load(Ordering::Relaxed) {
-                            // Drop incoming P2P punch packets when simulating blocked NAT.
                             continue;
                         }
                         // Immediately reply PunchPong over the SAME socket to open/confirm NAT mapping!
@@ -550,9 +916,7 @@ impl P2pEngine {
                             });
                         }
                     }
-                    UdpControlPacket::StunRequest { .. } => {
-                        // Clients do not serve STUN requests.
-                    }
+                    UdpControlPacket::StunRequest { .. } => {}
                 }
             }
         });
@@ -723,6 +1087,8 @@ async fn handle_incoming_stream(
 mod tests {
     use super::*;
     use crate::transfer::compute_file_sha256;
+    use chat_protocol::CandidateKind;
+    use std::net::IpAddr;
 
     #[tokio::test]
     async fn direct_hole_punch_and_file_transfer_and_blocked_nat_fallback() {
@@ -732,16 +1098,29 @@ mod tests {
         tokio::fs::create_dir_all(&dir_a).await.unwrap();
         tokio::fs::create_dir_all(&dir_b).await.unwrap();
 
-        // Create a 512 KB sample file to send directly over QUIC.
         let src_file = dir_a.join("demo_report.bin");
         let payload: Vec<u8> = (0..(512 * 1024)).map(|i| (i % 251) as u8).collect();
         tokio::fs::write(&src_file, &payload).await.unwrap();
         let (file_size, file_sha256) = compute_file_sha256(&src_file).await.unwrap();
 
-        let (peer_a, mut rx_a) =
-            P2pEngine::start("127.0.0.1:0".parse().unwrap(), None, dir_a.clone()).unwrap();
-        let (peer_b, mut rx_b) =
-            P2pEngine::start("127.0.0.1:0".parse().unwrap(), None, dir_b.clone()).unwrap();
+        let (peer_a, mut rx_a) = P2pEngine::start_with_options(
+            "127.0.0.1:0".parse().unwrap(),
+            None,
+            None,
+            false,
+            None,
+            dir_a.clone(),
+        )
+        .unwrap();
+        let (peer_b, mut rx_b) = P2pEngine::start_with_options(
+            "127.0.0.1:0".parse().unwrap(),
+            None,
+            None,
+            false,
+            None,
+            dir_b.clone(),
+        )
+        .unwrap();
 
         let cand_a = peer_a.discover_candidates().await;
         let cand_b = peer_b.discover_candidates().await;
@@ -771,6 +1150,8 @@ mod tests {
                     a_tid,
                     "alice".into(),
                     "bob".into(),
+                    NatType::Cone,
+                    NatType::Cone,
                     cand_b,
                     b_cert,
                     src_clone,
@@ -782,7 +1163,6 @@ mod tests {
                 .await;
         });
 
-        // Receiver auto-accepts once IncomingFileOffer arrives over direct QUIC.
         let mut received_path = None;
         while let Ok(Some(ev)) = tokio::time::timeout(Duration::from_secs(6), rx_b.recv()).await {
             match ev {
@@ -813,7 +1193,7 @@ mod tests {
         let saved = received_path.expect("receiver must save file");
         assert_eq!(tokio::fs::read(&saved).await.unwrap(), payload);
 
-        // 2. Now simulate strict Symmetric NAT block on Peer B -> direct file transfer MUST FAIL!
+        // 2. Simulate strict Symmetric NAT block on Peer B -> direct file transfer MUST FAIL!
         peer_b.set_simulate_nat_block(true);
         let cand_b2 = peer_b.discover_candidates().await;
         let session_id2 = uuid::Uuid::new_v4().to_string();
@@ -824,6 +1204,8 @@ mod tests {
                 transfer_id2.clone(),
                 "alice".into(),
                 "bob".into(),
+                NatType::Cone,
+                NatType::Cone,
                 cand_b2,
                 peer_b.cert_sha256().to_string(),
                 src_file,
@@ -847,6 +1229,235 @@ mod tests {
             failed_as_expected,
             "file transfer must fail when peers cannot punch NAT directly"
         );
+
+        let _ = tokio::fs::remove_dir_all(&tmp).await;
+    }
+
+    /// Simulates a REAL Office Symmetric NAT (Random Port) <-> Home Port-Restricted Cone NAT:
+    /// - Office (A) advertises a stale STUN port (unreachable!) and uses `SymmetricRandom`.
+    /// - Home (B) sits behind a real `cone_pinholes` filter: B drops ALL incoming packets from
+    ///   ports that B hasn't explicitly sent a packet to first!
+    /// - Verifies BOTH directions:
+    ///   (1) Office (Symmetric) sends file to Home (Cone) over winning Birthday-Attack socket!
+    ///   (2) Home (Cone) sends file to Office (Symmetric) over winning Birthday-Attack socket!
+    #[tokio::test]
+    async fn symmetric_nat_birthday_attack_file_transfer_both_directions() {
+        let tmp = std::env::temp_dir().join(format!("chat_sym_nat_{}", uuid::Uuid::new_v4()));
+        let dir_office = tmp.join("office");
+        let dir_home = tmp.join("home");
+        tokio::fs::create_dir_all(&dir_office).await.unwrap();
+        tokio::fs::create_dir_all(&dir_home).await.unwrap();
+
+        let src_file = dir_office.join("office_deck.bin");
+        let payload: Vec<u8> = (0..(128 * 1024)).map(|i| ((i * 17) % 256) as u8).collect();
+        tokio::fs::write(&src_file, &payload).await.unwrap();
+        let (file_size, file_sha256) = compute_file_sha256(&src_file).await.unwrap();
+
+        // Home sits behind a real Port-Restricted Cone NAT pinhole filter on its MuxUdpSocket:
+        // ANY packet arriving at Home from a port Home hasn't sent to first is DROPPED!
+        let home_pinholes: punch::ConePinholes = Arc::new(std::sync::Mutex::new(HashSet::new()));
+        let (office, mut rx_office) = P2pEngine::start_with_options(
+            "127.0.0.1:0".parse().unwrap(),
+            None,
+            None,
+            false,
+            None,
+            dir_office.clone(),
+        )
+        .unwrap();
+        let (home, mut rx_home) = P2pEngine::start_with_options(
+            "127.0.0.1:0".parse().unwrap(),
+            None,
+            None,
+            false,
+            Some(home_pinholes.clone()),
+            dir_home.clone(),
+        )
+        .unwrap();
+
+        let home_real_addr = home.local_addr();
+        // Give Home a fake STUN port for Office that is guaranteed NOT to match Office's real
+        // socket port -> Phase 1 & Phase 2 will NOT hit the advertised port; Phase 3 Birthday
+        // Attack MUST collide with one of Office's ephemeral sockets!
+        let fake_office_stun = SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 12345);
+        let office_cands = vec![CandidateAddr {
+            addr: fake_office_stun,
+            kind: CandidateKind::ServerReflexive,
+        }];
+        let home_cands = vec![CandidateAddr {
+            addr: home_real_addr,
+            kind: CandidateKind::ServerReflexive,
+        }];
+
+        // macOS/Linux allocate ephemeral ports in 49152..=65535 (or 32768..=65535).
+        let ephem_band = Some((32768u16, 65535u16));
+
+        // ---- Direction 1: Office (Symmetric, Initiator) -> Home (Cone, Responder) ----
+        let sid1 = uuid::Uuid::new_v4().to_string();
+        let tid1 = uuid::Uuid::new_v4().to_string();
+
+        let home_params1 = PunchParams {
+            session_id: sid1.clone(),
+            my_nat: NatType::Cone,
+            peer_nat: NatType::SymmetricRandom,
+            peer_candidates: office_cands.clone(),
+            is_initiator: false,
+            total_timeout: Duration::from_secs(18),
+            birthday_socket_count: 192,
+            spray_port_range: ephem_band,
+            cone_pinholes: Some(home_pinholes.clone()),
+        };
+        let office_params1 = PunchParams {
+            session_id: sid1.clone(),
+            my_nat: NatType::SymmetricRandom,
+            peer_nat: NatType::Cone,
+            peer_candidates: home_cands.clone(),
+            is_initiator: true,
+            total_timeout: Duration::from_secs(18),
+            birthday_socket_count: 192,
+            spray_port_range: ephem_band,
+            cone_pinholes: None,
+        };
+
+        let home_c1 = home.clone();
+        let t_home1 = tokio::spawn(async move {
+            home_c1
+                .respond_hole_punch_with_params("office".into(), home_params1)
+                .await
+        });
+
+        let office_c1 = office.clone();
+        let home_cert = home.cert_sha256().to_string();
+        let src1 = src_file.clone();
+        let sha1 = file_sha256.clone();
+        let tid1_clone = tid1.clone();
+        let t_office1 = tokio::spawn(async move {
+            office_c1
+                .send_file_direct_with_params(
+                    tid1_clone,
+                    "office".into(),
+                    "home".into(),
+                    office_params1,
+                    home_cert,
+                    src1,
+                    "office_deck.bin".into(),
+                    file_size,
+                    sha1,
+                )
+                .await;
+        });
+
+        let mut saved1 = None;
+        let dir1_deadline = tokio::time::Instant::now() + Duration::from_secs(22);
+        while let Ok(Some(ev)) = tokio::time::timeout_at(dir1_deadline, rx_home.recv()).await {
+            match ev {
+                P2pEvent::IncomingFileOffer { transfer_id, .. } if transfer_id == tid1 => {
+                    assert!(home.respond_incoming_file(&transfer_id, true).await);
+                }
+                P2pEvent::TransferCompleted {
+                    transfer_id,
+                    saved_path,
+                    ..
+                } if transfer_id == tid1 => {
+                    saved1 = saved_path;
+                    break;
+                }
+                P2pEvent::TransferFailed { reason, .. } => panic!("dir1 home failed: {reason}"),
+                _ => {}
+            }
+        }
+        let punch1 = t_home1.await.unwrap().expect("dir1 hole punch must succeed");
+        assert_eq!(punch1.strategy, PunchStrategy::BirthdayAttack);
+        t_office1.await.unwrap();
+        assert_eq!(tokio::fs::read(saved1.unwrap()).await.unwrap(), payload);
+
+        // Drain DIR1 sender events from rx_office before starting DIR2!
+        while rx_office.try_recv().is_ok() {}
+
+        // Clear Home's NAT pinhole table before Direction 2 so Phase 1/2 cannot reuse Direction 1's pinhole!
+        home_pinholes.lock().unwrap().clear();
+
+        // ---- Direction 2: Home (Cone, Initiator) -> Office (Symmetric, Responder) ----
+        let sid2 = uuid::Uuid::new_v4().to_string();
+        let tid2 = uuid::Uuid::new_v4().to_string();
+
+        let office_params2 = PunchParams {
+            session_id: sid2.clone(),
+            my_nat: NatType::SymmetricRandom,
+            peer_nat: NatType::Cone,
+            peer_candidates: home_cands,
+            is_initiator: false,
+            total_timeout: Duration::from_secs(18),
+            birthday_socket_count: 192,
+            spray_port_range: ephem_band,
+            cone_pinholes: None,
+        };
+        let home_params2 = PunchParams {
+            session_id: sid2.clone(),
+            my_nat: NatType::Cone,
+            peer_nat: NatType::SymmetricRandom,
+            peer_candidates: office_cands,
+            is_initiator: true,
+            total_timeout: Duration::from_secs(18),
+            birthday_socket_count: 192,
+            spray_port_range: ephem_band,
+            cone_pinholes: Some(home_pinholes),
+        };
+
+        let office_c2 = office.clone();
+        let t_office2 = tokio::spawn(async move {
+            office_c2
+                .respond_hole_punch_with_params("home".into(), office_params2)
+                .await
+        });
+
+        let home_c2 = home.clone();
+        let office_cert = office.cert_sha256().to_string();
+        let src2 = src_file.clone();
+        let sha2 = file_sha256.clone();
+        let tid2_clone = tid2.clone();
+        let t_home2 = tokio::spawn(async move {
+            home_c2
+                .send_file_direct_with_params(
+                    tid2_clone,
+                    "home".into(),
+                    "office".into(),
+                    home_params2,
+                    office_cert,
+                    src2,
+                    "home_to_office.bin".into(),
+                    file_size,
+                    sha2,
+                )
+                .await;
+        });
+
+        let mut saved2 = None;
+        let dir2_deadline = tokio::time::Instant::now() + Duration::from_secs(22);
+        while let Ok(Some(ev)) = tokio::time::timeout_at(dir2_deadline, rx_office.recv()).await {
+            match ev {
+                P2pEvent::IncomingFileOffer { transfer_id, .. } if transfer_id == tid2 => {
+                    assert!(office.respond_incoming_file(&transfer_id, true).await);
+                }
+                P2pEvent::TransferCompleted {
+                    transfer_id,
+                    saved_path,
+                    ..
+                } if transfer_id == tid2 => {
+                    saved2 = saved_path;
+                    break;
+                }
+                P2pEvent::TransferFailed { reason, .. } => panic!("dir2 office failed: {reason}"),
+                _ => {}
+            }
+        }
+        let punch2 = t_office2.await.unwrap().expect("dir2 hole punch must succeed");
+        assert!(
+            punch2.winning_socket.is_some(),
+            "office responder must win on an ephemeral birthday socket"
+        );
+        t_home2.await.unwrap();
+        assert_eq!(tokio::fs::read(saved2.unwrap()).await.unwrap(), payload);
 
         let _ = tokio::fs::remove_dir_all(&tmp).await;
     }

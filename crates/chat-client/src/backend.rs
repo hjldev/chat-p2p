@@ -2,8 +2,8 @@ use crate::app_state::{FileTransferItem, FileTransferStatus, PeerP2pStatus, Tran
 use chat_p2p::transfer::compute_file_sha256;
 use chat_p2p::{P2pEngine, P2pEvent};
 use chat_protocol::{
-    ChatMessage, ClientPacket, ConversationSummary, FriendInfo, FriendRequestItem, P2pPurpose,
-    ServerPacket, UserProfile,
+    ChatMessage, ClientPacket, ConversationSummary, FriendInfo, FriendRequestItem, NatType,
+    P2pPurpose, ServerPacket, UserProfile,
 };
 use futures::channel::mpsc as futures_mpsc;
 use futures_util::{SinkExt, StreamExt};
@@ -113,6 +113,7 @@ pub enum UiEvent {
     StunUpdated {
         local_addr: SocketAddr,
         reflexive_addr: Option<SocketAddr>,
+        nat_type: NatType,
     },
     PeerP2pStatusChanged {
         peer_user_id: String,
@@ -163,10 +164,12 @@ impl BackendHandle {
 enum PendingInitiatedSession {
     Probe {
         peer_user_id: String,
+        my_nat: NatType,
     },
     FileTransfer {
         transfer_id: String,
         peer_user_id: String,
+        my_nat: NatType,
         file_path: PathBuf,
         file_name: String,
         file_size: u64,
@@ -223,6 +226,7 @@ async fn run_backend(
     let _ = ui_tx.unbounded_send(UiEvent::StunUpdated {
         local_addr: p2p.local_addr(),
         reflexive_addr: None,
+        nat_type: NatType::Unknown,
     });
 
     let pending_sessions: Arc<Mutex<HashMap<String, PendingInitiatedSession>>> =
@@ -416,21 +420,25 @@ async fn run_backend(
                             let session_id = Uuid::new_v4().to_string();
                             let _ = ui_c.unbounded_send(UiEvent::PeerP2pStatusChanged {
                                 peer_user_id: peer_user_id.clone(),
-                                status: PeerP2pStatus::Punching,
+                                status: PeerP2pStatus::Punching(
+                                    "正在通过 STUN 探测外网地址与 NAT 类型...".to_string(),
+                                ),
                             });
-                            let candidates = p2p_c.discover_candidates().await;
+                            let discovery = p2p_c.discover_candidates_and_nat().await;
                             pending_c.lock().await.insert(
                                 session_id.clone(),
                                 PendingInitiatedSession::Probe {
                                     peer_user_id: peer_user_id.clone(),
+                                    my_nat: discovery.nat_type,
                                 },
                             );
                             let _ = ws_tx.send(ClientPacket::P2pOffer {
                                 session_id: session_id.clone(),
                                 to_user_id: peer_user_id.clone(),
                                 purpose: P2pPurpose::ConnectivityProbe,
-                                candidates,
+                                candidates: discovery.candidates,
                                 cert_sha256: p2p_c.cert_sha256().to_string(),
+                                nat_type: discovery.nat_type,
                             });
                             spawn_signaling_timeout(pending_c, ui_c, session_id, peer_user_id, None);
                         });
@@ -470,7 +478,9 @@ async fn run_backend(
 
                             let _ = ui_c.unbounded_send(UiEvent::PeerP2pStatusChanged {
                                 peer_user_id: peer_user_id.clone(),
-                                status: PeerP2pStatus::Punching,
+                                status: PeerP2pStatus::Punching(
+                                    "正在通过 STUN 探测外网地址与 NAT 类型...".to_string(),
+                                ),
                             });
                             let _ = ui_c.unbounded_send(UiEvent::FileTransferUpserted(FileTransferItem {
                                 transfer_id: transfer_id.clone(),
@@ -479,16 +489,19 @@ async fn run_backend(
                                 file_name: file_name.clone(),
                                 file_size,
                                 local_source_path: Some(file_path.clone()),
-                                status: FileTransferStatus::Punching,
+                                status: FileTransferStatus::Punching(
+                                    "正在探测本机 NAT 类型并交换打洞信令...".to_string(),
+                                ),
                                 created_at_ms: now,
                             }));
 
-                            let candidates = p2p_c.discover_candidates().await;
+                            let discovery = p2p_c.discover_candidates_and_nat().await;
                             pending_c.lock().await.insert(
                                 session_id.clone(),
                                 PendingInitiatedSession::FileTransfer {
                                     transfer_id: transfer_id.clone(),
                                     peer_user_id: peer_user_id.clone(),
+                                    my_nat: discovery.nat_type,
                                     file_path,
                                     file_name: file_name.clone(),
                                     file_size,
@@ -505,8 +518,9 @@ async fn run_backend(
                                     file_size,
                                     file_sha256,
                                 },
-                                candidates,
+                                candidates: discovery.candidates,
                                 cert_sha256: p2p_c.cert_sha256().to_string(),
+                                nat_type: discovery.nat_type,
                             });
 
                             spawn_signaling_timeout(
@@ -684,14 +698,20 @@ async fn handle_server_packet(
     ui_tx: &futures_mpsc::UnboundedSender<UiEvent>,
 ) {
     match pkt {
-        ServerPacket::AuthOk { user, stun_port } => {
+        ServerPacket::AuthOk {
+            user,
+            stun_port,
+            stun_alt_port,
+        } => {
             *current_user_id.lock().await = Some(user.id.clone());
             let host = current_server_host.lock().await.clone();
-            if let Some(stun_addr) = resolve_stun_addr(&host, stun_port) {
-                p2p.set_stun_server(Some(stun_addr)).await;
+            let primary = resolve_stun_addr(&host, stun_port);
+            let alt = stun_alt_port.and_then(|p| resolve_stun_addr(&host, p));
+            if primary.is_some() {
+                p2p.set_stun_servers(primary, alt).await;
                 let p2p_c = p2p.clone();
                 tokio::spawn(async move {
-                    let _ = p2p_c.discover_candidates().await;
+                    let _ = p2p_c.discover_candidates_and_nat().await;
                 });
             }
             let _ = ui_tx.unbounded_send(UiEvent::AuthOk { user });
@@ -754,9 +774,10 @@ async fn handle_server_packet(
             purpose,
             candidates,
             cert_sha256: _,
+            nat_type: peer_nat,
         } => {
-            // Responder side: immediately discover STUN/LAN candidates, send P2pAnswer,
-            // and start simultaneous UDP hole punching toward the initiator!
+            // Responder side: discover STUN/NAT type, reply P2pAnswer, and run 3-phase progressive
+            // hole punching (including ephemeral QUIC acceptor if Symmetric NAT Birthday Attack hits!).
             let Some(ws_tx) = active_ws.as_ref().map(|w| w.out_tx.clone()) else {
                 return;
             };
@@ -765,18 +786,28 @@ async fn handle_server_packet(
             tokio::spawn(async move {
                 let _ = ui_c.unbounded_send(UiEvent::PeerP2pStatusChanged {
                     peer_user_id: from_user_id.clone(),
-                    status: PeerP2pStatus::Punching,
+                    status: PeerP2pStatus::Punching(
+                        "收到好友 P2P 直连请求，正在探测 NAT 类型...".to_string(),
+                    ),
                 });
-                let my_cands = p2p_c.discover_candidates().await;
+                let discovery = p2p_c.discover_candidates_and_nat().await;
                 let _ = ws_tx.send(ClientPacket::P2pAnswer {
                     session_id: session_id.clone(),
                     to_user_id: from_user_id.clone(),
-                    candidates: my_cands,
+                    candidates: discovery.candidates,
                     cert_sha256: p2p_c.cert_sha256().to_string(),
+                    nat_type: discovery.nat_type,
                 });
 
                 match p2p_c
-                    .punch_hole(&session_id, &candidates, Duration::from_secs(4))
+                    .respond_hole_punch(
+                        &session_id,
+                        from_user_id.clone(),
+                        discovery.nat_type,
+                        peer_nat,
+                        candidates,
+                        Duration::from_secs(22),
+                    )
                     .await
                 {
                     Ok(punched) => {
@@ -785,6 +816,7 @@ async fn handle_server_packet(
                             status: PeerP2pStatus::DirectReady {
                                 peer_addr: punched.peer_addr,
                                 rtt_ms: punched.rtt_ms,
+                                strategy: punched.strategy.label_zh().to_string(),
                             },
                         });
                     }
@@ -814,6 +846,7 @@ async fn handle_server_packet(
             from_user_id,
             candidates,
             cert_sha256,
+            nat_type: peer_nat,
         } => {
             let pending = pending_sessions.lock().await.remove(&session_id);
             let Some(session) = pending else {
@@ -828,15 +861,20 @@ async fn handle_server_packet(
             let ui_c = ui_tx.clone();
 
             match session {
-                PendingInitiatedSession::Probe { peer_user_id } => {
+                PendingInitiatedSession::Probe {
+                    peer_user_id,
+                    my_nat,
+                } => {
                     tokio::spawn(async move {
                         match p2p_c
                             .probe_direct_connectivity(
                                 session_id,
                                 peer_user_id.clone(),
+                                my_nat,
+                                peer_nat,
                                 candidates,
                                 cert_sha256,
-                                Duration::from_secs(4),
+                                Duration::from_secs(22),
                             )
                             .await
                         {
@@ -844,8 +882,10 @@ async fn handle_server_packet(
                                 let _ = ui_c.unbounded_send(UiEvent::SystemNotice {
                                     peer_user_id,
                                     text: format!(
-                                        "P2P 自动打洞探测成功！已建立 QUIC 直连（{}，RTT {}ms），可直接高速互传文件。",
-                                        punched.peer_addr, punched.rtt_ms
+                                        "P2P 自动打洞探测成功（{}）！已建立 QUIC 直连（{}，RTT {}ms），可直接高速互传文件。",
+                                        punched.strategy.label_zh(),
+                                        punched.peer_addr,
+                                        punched.rtt_ms
                                     ),
                                     is_warning: false,
                                 });
@@ -872,6 +912,7 @@ async fn handle_server_packet(
                 PendingInitiatedSession::FileTransfer {
                     transfer_id,
                     peer_user_id,
+                    my_nat,
                     file_path,
                     file_name,
                     file_size,
@@ -885,13 +926,15 @@ async fn handle_server_packet(
                                 transfer_id,
                                 my_uid,
                                 peer_user_id,
+                                my_nat,
+                                peer_nat,
                                 candidates,
                                 cert_sha256,
                                 file_path,
                                 file_name,
                                 file_size,
                                 file_sha256,
-                                Duration::from_secs(4),
+                                Duration::from_secs(22),
                             )
                             .await;
                     });
@@ -934,21 +977,37 @@ fn handle_p2p_event(ev: P2pEvent, ui_tx: &futures_mpsc::UnboundedSender<UiEvent>
         P2pEvent::StunUpdated {
             reflexive_addr,
             local_addr,
+            nat_type,
         } => {
             let _ = ui_tx.unbounded_send(UiEvent::StunUpdated {
                 local_addr,
                 reflexive_addr,
+                nat_type,
+            });
+        }
+        P2pEvent::PunchProgress {
+            peer_user_id,
+            stage,
+        } => {
+            let _ = ui_tx.unbounded_send(UiEvent::PeerP2pStatusChanged {
+                peer_user_id,
+                status: PeerP2pStatus::Punching(stage),
             });
         }
         P2pEvent::DirectLinkEstablished {
             peer_user_id,
             peer_addr,
             rtt_ms,
+            strategy,
             ..
         } => {
             let _ = ui_tx.unbounded_send(UiEvent::PeerP2pStatusChanged {
                 peer_user_id,
-                status: PeerP2pStatus::DirectReady { peer_addr, rtt_ms },
+                status: PeerP2pStatus::DirectReady {
+                    peer_addr,
+                    rtt_ms,
+                    strategy: strategy.label_zh().to_string(),
+                },
             });
         }
         P2pEvent::IncomingFileOffer {
@@ -1059,7 +1118,7 @@ fn spawn_signaling_timeout(
     transfer_id: Option<String>,
 ) {
     tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_secs(6)).await;
+        tokio::time::sleep(Duration::from_secs(10)).await;
         if pending.lock().await.remove(&session_id).is_some() {
             let reason = "等待对方 P2P 打洞信令响应超时，无法建立直连".to_string();
             let _ = ui_tx.unbounded_send(UiEvent::PeerP2pStatusChanged {

@@ -179,6 +179,110 @@ fn decode_socket_addr(data: &[u8]) -> Result<(SocketAddr, usize), UdpCodecError>
     }
 }
 
+/// RFC 5389 STUN magic cookie (`0x2112A442`).
+/// Note: RFC 5389 STUN Binding packets always have top two bits `00` (so byte 0 never has
+/// RFC 9000 QUIC fixed bit `0x40` set) and can safely share the exact same UDP socket with QUIC!
+pub const STUN_RFC5389_MAGIC: [u8; 4] = [0x21, 0x12, 0xA4, 0x42];
+
+/// Check whether a raw UDP payload is an RFC 5389 STUN packet.
+pub fn is_rfc5389_stun_packet(data: &[u8]) -> bool {
+    data.len() >= 20 && (data[0] & 0xC0) == 0 && data[4..8] == STUN_RFC5389_MAGIC
+}
+
+/// Build a 20-byte RFC 5389 STUN Binding Request.
+pub fn encode_rfc5389_stun_request(tx_id: [u8; 12]) -> [u8; 20] {
+    let mut pkt = [0u8; 20];
+    // Message Type: Binding Request (0x0001), Message Length: 0x0000
+    pkt[0] = 0x00;
+    pkt[1] = 0x01;
+    pkt[2] = 0x00;
+    pkt[3] = 0x00;
+    pkt[4..8].copy_from_slice(&STUN_RFC5389_MAGIC);
+    pkt[8..20].copy_from_slice(&tx_id);
+    pkt
+}
+
+/// Decode an RFC 5389 STUN Binding Success Response (`0x0101`), extracting `XOR-MAPPED-ADDRESS`
+/// (0x0020) or fallback `MAPPED-ADDRESS` (0x0001).
+pub fn decode_rfc5389_stun_response(data: &[u8]) -> Option<([u8; 12], SocketAddr)> {
+    if !is_rfc5389_stun_packet(data) {
+        return None;
+    }
+    let msg_type = u16::from_be_bytes([data[0], data[1]]);
+    if msg_type != 0x0101 {
+        return None;
+    }
+    let msg_len = u16::from_be_bytes([data[2], data[3]]) as usize;
+    if data.len() < 20 + msg_len {
+        return None;
+    }
+    let mut tx_id = [0u8; 12];
+    tx_id.copy_from_slice(&data[8..20]);
+
+    let mut pos = 20;
+    let end = 20 + msg_len;
+    let mut mapped_fallback: Option<SocketAddr> = None;
+
+    while pos + 4 <= end {
+        let attr_type = u16::from_be_bytes([data[pos], data[pos + 1]]);
+        let attr_len = u16::from_be_bytes([data[pos + 2], data[pos + 3]]) as usize;
+        pos += 4;
+        if pos + attr_len > end {
+            break;
+        }
+        let val = &data[pos..pos + attr_len];
+        // 0x0020 = XOR-MAPPED-ADDRESS, 0x0001 = MAPPED-ADDRESS
+        if (attr_type == 0x0020 || attr_type == 0x0001) && val.len() >= 8 {
+            let family = val[1];
+            let raw_port = u16::from_be_bytes([val[2], val[3]]);
+            let port = if attr_type == 0x0020 {
+                raw_port ^ 0x2112
+            } else {
+                raw_port
+            };
+            if family == 0x01 && val.len() >= 8 {
+                let mut ip_bytes = [val[4], val[5], val[6], val[7]];
+                if attr_type == 0x0020 {
+                    for i in 0..4 {
+                        ip_bytes[i] ^= STUN_RFC5389_MAGIC[i];
+                    }
+                }
+                let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::from(ip_bytes)), port);
+                if attr_type == 0x0020 {
+                    return Some((tx_id, addr));
+                }
+                mapped_fallback = Some(addr);
+            } else if family == 0x02 && val.len() >= 20 {
+                let mut ip_bytes = [0u8; 16];
+                ip_bytes.copy_from_slice(&val[4..20]);
+                if attr_type == 0x0020 {
+                    for i in 0..4 {
+                        ip_bytes[i] ^= STUN_RFC5389_MAGIC[i];
+                    }
+                    for i in 0..12 {
+                        ip_bytes[4 + i] ^= tx_id[i];
+                    }
+                }
+                let addr = SocketAddr::new(IpAddr::V6(Ipv6Addr::from(ip_bytes)), port);
+                if attr_type == 0x0020 {
+                    return Some((tx_id, addr));
+                }
+                mapped_fallback = Some(addr);
+            }
+        }
+        // STUN attributes are padded to 4-byte boundaries.
+        let padded = (attr_len + 3) & !3;
+        pos += padded;
+    }
+
+    mapped_fallback.map(|addr| (tx_id, addr))
+}
+
+/// Returns true if a UDP packet is ANY non-QUIC control datagram (custom CP2P or RFC 5389 STUN).
+pub fn is_non_quic_control_packet(data: &[u8]) -> bool {
+    UdpControlPacket::is_control_packet(data) || is_rfc5389_stun_packet(data)
+}
+
 /// Parse a UUID string into its 16-byte representation for compact UDP hole-punch frames.
 pub fn session_id_to_bytes(session_id: &str) -> [u8; 16] {
     if let Ok(u) = uuid::Uuid::parse_str(session_id) {
@@ -224,5 +328,37 @@ mod tests {
             let decoded = UdpControlPacket::decode(&raw).unwrap();
             assert_eq!(decoded, pkt);
         }
+    }
+
+    #[test]
+    fn decode_rfc5389_xor_mapped_address_ipv4() {
+        let tx_id = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+        let req = encode_rfc5389_stun_request(tx_id);
+        assert!(is_rfc5389_stun_packet(&req));
+        assert_eq!(req[0] & 0x40, 0, "RFC 5389 STUN must never set QUIC fixed bit");
+
+        // Build synthetic Binding Success Response with XOR-MAPPED-ADDRESS for 27.215.119.62:33936
+        let expected: SocketAddr = "27.215.119.62:33936".parse().unwrap();
+        let xor_port = 33936u16 ^ 0x2112;
+        let ip = [27u8, 215, 119, 62];
+        let xor_ip = [
+            ip[0] ^ STUN_RFC5389_MAGIC[0],
+            ip[1] ^ STUN_RFC5389_MAGIC[1],
+            ip[2] ^ STUN_RFC5389_MAGIC[2],
+            ip[3] ^ STUN_RFC5389_MAGIC[3],
+        ];
+        let mut resp = Vec::new();
+        resp.extend_from_slice(&[0x01, 0x01, 0x00, 0x0C]); // Success Response, len=12
+        resp.extend_from_slice(&STUN_RFC5389_MAGIC);
+        resp.extend_from_slice(&tx_id);
+        resp.extend_from_slice(&[0x00, 0x20, 0x00, 0x08]); // XOR-MAPPED-ADDRESS, len=8
+        resp.extend_from_slice(&[0x00, 0x01]); // IPv4
+        resp.extend_from_slice(&xor_port.to_be_bytes());
+        resp.extend_from_slice(&xor_ip);
+
+        assert!(is_non_quic_control_packet(&resp));
+        let (got_tx, got_addr) = decode_rfc5389_stun_response(&resp).unwrap();
+        assert_eq!(got_tx, tx_id);
+        assert_eq!(got_addr, expected);
     }
 }

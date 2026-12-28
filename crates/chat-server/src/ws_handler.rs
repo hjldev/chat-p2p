@@ -131,6 +131,7 @@ async fn finish_login(
     let _ = out_tx.send(ServerPacket::AuthOk {
         user,
         stun_port: state.stun_port,
+        stun_alt_port: state.stun_alt_port,
     });
     send_full_state(state, &uid, out_tx).await;
     state.broadcast_presence(&uid, true).await;
@@ -365,6 +366,7 @@ async fn handle_authed_packet(
             purpose,
             candidates,
             cert_sha256,
+            nat_type,
         } => {
             if !state.db.are_friends(uid, &to_user_id).unwrap_or(false) {
                 let _ = out_tx.send(ServerPacket::P2pSignalingFailed {
@@ -391,6 +393,7 @@ async fn handle_authed_packet(
                         purpose,
                         candidates,
                         cert_sha256,
+                        nat_type,
                     },
                 )
                 .await;
@@ -407,6 +410,7 @@ async fn handle_authed_packet(
             to_user_id,
             candidates,
             cert_sha256,
+            nat_type,
         } => {
             let delivered = state
                 .send_to_user(
@@ -416,6 +420,7 @@ async fn handle_authed_packet(
                         from_user_id: uid.to_string(),
                         candidates,
                         cert_sha256,
+                        nat_type,
                     },
                 )
                 .await;

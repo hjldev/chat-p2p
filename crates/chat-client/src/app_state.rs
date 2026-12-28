@@ -1,4 +1,6 @@
-use chat_protocol::{ChatMessage, ConversationSummary, FriendInfo, FriendRequestItem, UserProfile};
+use chat_protocol::{
+    ChatMessage, ConversationSummary, FriendInfo, FriendRequestItem, NatType, UserProfile,
+};
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -26,8 +28,12 @@ pub enum ContactsSubView {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PeerP2pStatus {
     Unknown,
-    Punching,
-    DirectReady { peer_addr: SocketAddr, rtt_ms: u32 },
+    Punching(String),
+    DirectReady {
+        peer_addr: SocketAddr,
+        rtt_ms: u32,
+        strategy: String,
+    },
     Unreachable { reason: String },
 }
 
@@ -39,8 +45,8 @@ pub enum TransferDirection {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum FileTransferStatus {
-    /// Exchanging STUN/LAN candidates and running simultaneous UDP hole punching.
-    Punching,
+    /// Exchanging STUN/LAN candidates and running 3-phase progressive UDP hole punching.
+    Punching(String),
     /// Direct P2P QUIC link succeeded; waiting for receiver to accept or reject.
     WaitingAccept { peer_addr: SocketAddr },
     /// Streaming directly over P2P QUIC (zero bytes through server).
@@ -126,6 +132,7 @@ pub struct ClientState {
     /// Local P2P socket / STUN diagnostics.
     pub local_udp_addr: Option<SocketAddr>,
     pub reflexive_addr: Option<SocketAddr>,
+    pub local_nat_type: NatType,
     pub simulate_nat_block: bool,
 
     /// Ephemeral top toast banner (errors or quick feedback).
@@ -157,6 +164,7 @@ impl Default for ClientState {
             p2p_status_by_peer: HashMap::new(),
             local_udp_addr: None,
             reflexive_addr: None,
+            local_nat_type: NatType::Unknown,
             simulate_nat_block: false,
             toast: None,
         }
@@ -272,9 +280,11 @@ impl ClientState {
         let nat_block = self.simulate_nat_block;
         let local_udp = self.local_udp_addr;
         let reflexive = self.reflexive_addr;
+        let nat_type = self.local_nat_type;
         *self = Self::default();
         self.simulate_nat_block = nat_block;
         self.local_udp_addr = local_udp;
         self.reflexive_addr = reflexive;
+        self.local_nat_type = nat_type;
     }
 }

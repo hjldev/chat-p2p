@@ -1,11 +1,12 @@
-use chat_protocol::UdpControlPacket;
+use chat_protocol::is_non_quic_control_packet;
 use quinn::udp::{RecvMeta, Transmit};
 use quinn::{AsyncUdpSocket, UdpPoller};
+use std::collections::HashSet;
 use std::io::{self, IoSliceMut};
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use tokio::io::ReadBuf;
 use tokio::net::UdpSocket;
@@ -23,6 +24,9 @@ pub struct MuxUdpSocket {
     ctrl_tx: mpsc::UnboundedSender<(SocketAddr, Vec<u8>)>,
     /// Optional test flag simulating Symmetric NAT / strict firewall blocking all peer P2P UDP.
     simulate_nat_block: Arc<AtomicBool>,
+    /// Optional test-only Port-Restricted Cone NAT inbound pinhole filter.
+    /// When `Some`, inbound packets from `src` are dropped unless `src` was previously dialed.
+    cone_pinholes: Option<Arc<Mutex<HashSet<SocketAddr>>>>,
 }
 
 impl MuxUdpSocket {
@@ -35,7 +39,13 @@ impl MuxUdpSocket {
             socket,
             ctrl_tx,
             simulate_nat_block,
+            cone_pinholes: None,
         }
+    }
+
+    pub fn with_cone_pinholes(mut self, pinholes: Arc<Mutex<HashSet<SocketAddr>>>) -> Self {
+        self.cone_pinholes = Some(pinholes);
+        self
     }
 
     pub fn raw_socket(&self) -> Arc<UdpSocket> {
@@ -65,6 +75,9 @@ impl AsyncUdpSocket for MuxUdpSocket {
         if self.simulate_nat_block.load(Ordering::Relaxed) {
             // Simulate silent UDP packet drop by strict NAT/firewall.
             return Ok(());
+        }
+        if let Some(pinholes) = &self.cone_pinholes {
+            pinholes.lock().unwrap().insert(transmit.destination);
         }
         match self.socket.try_send_to(transmit.contents, transmit.destination) {
             Ok(_) => Ok(()),
@@ -98,8 +111,13 @@ impl AsyncUdpSocket for MuxUdpSocket {
                     return Poll::Ready(Err(e));
                 }
                 Poll::Ready(Ok(src)) => {
+                    if let Some(pinholes) = &self.cone_pinholes {
+                        if !pinholes.lock().unwrap().contains(&src) {
+                            continue;
+                        }
+                    }
                     let filled = read_buf.filled();
-                    if UdpControlPacket::is_control_packet(filled) {
+                    if is_non_quic_control_packet(filled) {
                         let _ = self.ctrl_tx.send((src, filled.to_vec()));
                         // Continue polling for the next QUIC datagram (keeping waker registered).
                         continue;

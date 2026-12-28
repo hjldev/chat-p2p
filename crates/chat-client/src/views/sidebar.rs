@@ -38,16 +38,20 @@ pub fn render_sidebar(app: &mut ChatApp, cx: &mut Context<ChatApp>) -> impl Into
                         .cursor_pointer()
                         .child(render_avatar(&me.nickname, me.avatar_color, 38.0, Some(app.state.connected)))
                         .on_click(cx.listener(move |this, _, _, cx| {
+                            let nat_label = this.state.local_nat_type.label_zh();
                             let info = match (this.state.reflexive_addr, this.state.local_udp_addr) {
                                 (Some(r), Some(l)) => format!(
-                                    "当前账号：{} (@{}) | STUN 外网映射 {} | 本地 UDP :{}",
-                                    me.nickname, me.username, r, l.port()
+                                    "当前账号：{} (@{}) | {} | STUN 外网 {} | 本地 UDP :{}",
+                                    me.nickname, me.username, nat_label, r, l.port()
                                 ),
                                 (None, Some(l)) => format!(
-                                    "当前账号：{} (@{}) | 本地 P2P UDP :{}",
-                                    me.nickname, me.username, l.port()
+                                    "当前账号：{} (@{}) | {} | 本地 P2P UDP :{}",
+                                    me.nickname, me.username, nat_label, l.port()
                                 ),
-                                _ => format!("当前账号：{} (@{})", me.nickname, me.username),
+                                _ => format!(
+                                    "当前账号：{} (@{}) | {}",
+                                    me.nickname, me.username, nat_label
+                                ),
                             };
                             this.state.toast = Some((info, false));
                             cx.notify();

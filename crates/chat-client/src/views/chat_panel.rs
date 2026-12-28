@@ -208,15 +208,19 @@ fn render_chat_header(
             colors::TEXT_SECONDARY,
             "未探测直连 · 发文件时自动打洞".to_string(),
         ),
-        PeerP2pStatus::Punching => (
+        PeerP2pStatus::Punching(stage) => (
             colors::WARN_BG,
             colors::WARN_AMBER,
-            "正在自动 P2P 打洞...".to_string(),
+            format!("🔄 {}", stage),
         ),
-        PeerP2pStatus::DirectReady { peer_addr, rtt_ms } => (
+        PeerP2pStatus::DirectReady {
+            peer_addr,
+            rtt_ms,
+            strategy,
+        } => (
             colors::WECHAT_GREEN_SOFT,
             0x137A3F,
-            format!("⚡ P2P 直连就绪 ({} · {}ms)", peer_addr, rtt_ms),
+            format!("⚡ P2P 直连就绪·{} ({} · {}ms)", strategy, peer_addr, rtt_ms),
         ),
         PeerP2pStatus::Unreachable { .. } => (
             colors::ERR_BG,
@@ -426,7 +430,7 @@ fn render_file_card(transfer: FileTransferItem, cx: &mut Context<ChatApp>) -> im
     };
 
     let status_body: AnyElement = match &transfer.status {
-        FileTransferStatus::Punching => div()
+        FileTransferStatus::Punching(stage) => div()
             .flex()
             .items_center()
             .gap_2()
@@ -436,7 +440,7 @@ fn render_file_card(transfer: FileTransferItem, cx: &mut Context<ChatApp>) -> im
             .bg(colors::c(colors::WARN_BG))
             .text_xs()
             .text_color(colors::c(0xA85B00))
-            .child("🔄 正在交换 NAT 地址并自动 P2P 打洞...")
+            .child(format!("🔄 {}", stage))
             .into_any_element(),
 
         FileTransferStatus::WaitingAccept { peer_addr } => {
