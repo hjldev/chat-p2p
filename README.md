@@ -122,7 +122,10 @@ cargo test --workspace -- --nocapture
   - `chat-client-windows-x86_64.zip`
 - **macOS 客户端（按需手动构建）**：
   - GitHub Actions 手动触发时勾选 `build_macos` 可生成 `chat-client-macos-arm64.dmg`；
-  - 或在本地 M 系列 Mac 直接执行 `cargo build --release -p chat-client` 构建。
+  - 或在本地 M 系列 Mac 一键打包（生成 `dist/ChatP2P.app` 与 `dist/chat-client-macos-arm64.dmg`）：
+    ```bash
+    ./scripts/package-macos.sh
+    ```
 - **校验文件**：`SHA256SUMS.txt`
 
 ### 触发方式
