@@ -129,9 +129,13 @@ cargo test --workspace -- --nocapture
 - **校验文件**：`SHA256SUMS.txt`
 
 ### 触发方式
-1. **推送版本标签自动发布 Release**：
+1. **推送版本标签自动发布 Release（`Build & Release`）**：
    ```bash
    git tag v0.1.0
    git push origin v0.1.0
    ```
-2. **手动触发构建**：在 GitHub 仓库的 **Actions -> Build & Release -> Run workflow** 点击触发，完成后可在页面直接下载各平台 Artifacts。
+2. **手动单独构建某一端客户端**：在 GitHub 仓库 **Actions** 左侧栏分别点击并运行：
+   - **Build Client (Linux)**（`.github/workflows/build-client-linux.yml`）
+   - **Build Client (Windows)**（`.github/workflows/build-client-windows.yml`）
+   - **Build Client (macOS)**（`.github/workflows/build-client-macos.yml`）
+3. **手动全量构建**：运行 **Build & Release**（可按需勾选 `build_macos`），构建完成后直接下载 Artifacts。

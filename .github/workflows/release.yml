@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "手动构建版本号标识（仅用于产物与 Info.plist 版本号，不创建 Release）"
+        description: "手动构建版本号标识（仅用于 macOS Info.plist，不创建 Release）"
         required: false
         default: "0.1.0"
         type: string
@@ -94,246 +94,26 @@ jobs:
           if-no-files-found: error
 
   # ---------------------------------------------------------------------------
-  # 2. 客户端打包 - Linux x86_64 (Ubuntu 22.04 容器，GLIBC <= 2.35)
+  # 2. 复用各平台客户端独立工作流（无重复配置）
   # ---------------------------------------------------------------------------
   build-client-linux:
     name: Client (Linux x86_64)
-    runs-on: ubuntu-latest
-    container:
-      image: ubuntu:22.04
-    defaults:
-      run:
-        shell: bash
-    env:
-      DEBIAN_FRONTEND: noninteractive
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+    uses: ./.github/workflows/build-client-linux.yml
 
-      - name: Install Linux GPUI dependencies & Rust stable toolchain
-        run: |
-          apt-get update
-          apt-get install -y --no-install-recommends \
-            curl \
-            ca-certificates \
-            git \
-            build-essential \
-            pkg-config \
-            cmake \
-            clang \
-            libssl-dev \
-            libxcb1-dev \
-            libxcb-render0-dev \
-            libxcb-shape0-dev \
-            libxcb-xfixes0-dev \
-            libx11-dev \
-            libx11-xcb-dev \
-            libxkbcommon-dev \
-            libxkbcommon-x11-dev \
-            libwayland-dev \
-            libfontconfig1-dev \
-            libfreetype6-dev \
-            libvulkan-dev \
-            libasound2-dev
-          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | \
-            sh -s -- -y --profile minimal --default-toolchain stable
-          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-
-      - name: Cache Cargo dependencies
-        uses: Swatinem/rust-cache@v2
-        with:
-          key: client-linux-ubuntu2204
-
-      - name: Build chat-client (release)
-        run: cargo build --release --locked --target x86_64-unknown-linux-gnu -p chat-client
-
-      - name: Verify max required GLIBC version & package (.tar.gz)
-        run: |
-          set -euo pipefail
-          BIN="target/x86_64-unknown-linux-gnu/release/chat-client"
-          echo "Required GLIBC versions:"
-          (readelf --version-info "$BIN" | grep -oE 'GLIBC_[0-9]+(\.[0-9]+)+' | sort -Vu || true)
-          STAGE="dist/chat-client-linux-x86_64"
-          mkdir -p "$STAGE"
-          cp "$BIN" "$STAGE/"
-          cp crates/chat-client/assets/icon.png "$STAGE/chat-client.png"
-          cp README.md "$STAGE/"
-          cat > "$STAGE/install-desktop.sh" <<'EOF'
-          #!/usr/bin/env bash
-          set -euo pipefail
-          DIR="$(cd "$(dirname "$0")" && pwd)"
-          mkdir -p "$HOME/.local/share/applications" "$HOME/.local/share/icons/hicolor/512x512/apps"
-          cp "$DIR/chat-client.png" "$HOME/.local/share/icons/hicolor/512x512/apps/chat-p2p.png"
-          cat > "$HOME/.local/share/applications/chat-p2p.desktop" <<DESKTOP
-          [Desktop Entry]
-          Type=Application
-          Name=微连 ChatP2P
-          Comment=Rust + GPUI P2P Direct File & Chat Client
-          Exec=$DIR/chat-client
-          Icon=chat-p2p
-          Terminal=false
-          Categories=Network;InstantMessaging;
-          DESKTOP
-          echo "已安装桌面快捷方式与图标: ~/.local/share/applications/chat-p2p.desktop"
-          EOF
-          chmod +x "$STAGE/chat-client" "$STAGE/install-desktop.sh"
-          tar -C dist -czf "dist/chat-client-linux-x86_64.tar.gz" "chat-client-linux-x86_64"
-
-      - name: Upload Linux client artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: chat-client-linux-x86_64
-          path: dist/chat-client-linux-x86_64.tar.gz
-          if-no-files-found: error
-
-  # ---------------------------------------------------------------------------
-  # 3. 客户端打包 - Windows x86_64
-  # ---------------------------------------------------------------------------
   build-client-windows:
     name: Client (Windows x86_64)
-    runs-on: windows-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+    uses: ./.github/workflows/build-client-windows.yml
 
-      - name: Setup Rust stable toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: x86_64-pc-windows-msvc
-
-      - name: Cache Cargo dependencies
-        uses: Swatinem/rust-cache@v2
-        with:
-          key: client-windows-x86_64-crt-static
-
-      - name: Build chat-client (release, static CRT)
-        run: cargo build --release --locked --target x86_64-pc-windows-msvc -p chat-client
-
-      - name: Verify no VCRUNTIME DLL dependency & package (.zip)
-        shell: pwsh
-        run: |
-          $exe = "target/x86_64-pc-windows-msvc/release/chat-client.exe"
-          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
-          if (Test-Path $vswhere) {
-            $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
-            $dumpbin = Get-ChildItem -Path "$vsPath\VC\Tools\MSVC" -Filter "dumpbin.exe" -Recurse |
-              Where-Object { $_.FullName -like "*\Hostx64\x64\dumpbin.exe" } |
-              Select-Object -First 1 -ExpandProperty FullName
-            if ($dumpbin) {
-              $deps = (& $dumpbin /dependents $exe) -join "`n"
-              Write-Output $deps
-              if ($deps -match "vcruntime|msvcp") {
-                Write-Error "Binary still dynamically depends on VCRUNTIME/MSVCP DLLs!"
-                exit 1
-              }
-            }
-          }
-          $stage = "dist/chat-client-windows-x86_64"
-          New-Item -ItemType Directory -Force -Path $stage | Out-Null
-          Copy-Item $exe "$stage/"
-          Copy-Item "README.md" "$stage/"
-          Compress-Archive -Path "$stage/*" -DestinationPath "dist/chat-client-windows-x86_64.zip" -Force
-
-      - name: Upload Windows client artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: chat-client-windows-x86_64
-          path: dist/chat-client-windows-x86_64.zip
-          if-no-files-found: error
-
-  # ---------------------------------------------------------------------------
-  # 4. 客户端打包 - macOS Apple Silicon（仅手动勾选 build_macos 时触发）
-  # ---------------------------------------------------------------------------
   build-client-macos:
     name: Client (macOS Apple Silicon)
     if: github.event_name == 'workflow_dispatch' && inputs.build_macos == true
-    runs-on: ${{ inputs.macos_runner || 'macos-15' }}
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Setup Rust stable toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-apple-darwin
-
-      - name: Cache Cargo dependencies
-        uses: Swatinem/rust-cache@v2
-        with:
-          key: client-macos-arm64
-
-      - name: Build chat-client (release)
-        run: cargo build --release --locked --target aarch64-apple-darwin -p chat-client
-
-      - name: Package macOS client (.dmg)
-        shell: bash
-        run: |
-          set -euo pipefail
-          VERSION="${GITHUB_REF_NAME#v}"
-          if [[ "$GITHUB_REF_TYPE" != "tag" ]]; then
-            VERSION="${{ inputs.version || '0.1.0' }}"
-          fi
-
-          DMG_STAGE="dist/dmg-chat-client-macos-arm64"
-          APP_DIR="$DMG_STAGE/ChatP2P.app"
-          mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
-
-          cp "target/aarch64-apple-darwin/release/chat-client" "$APP_DIR/Contents/MacOS/chat-client"
-          cp "crates/chat-client/assets/AppIcon.icns" "$APP_DIR/Contents/Resources/AppIcon.icns"
-          chmod +x "$APP_DIR/Contents/MacOS/chat-client"
-
-          cat > "$APP_DIR/Contents/Info.plist" <<EOF
-          <?xml version="1.0" encoding="UTF-8"?>
-          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-          <plist version="1.0">
-          <dict>
-            <key>CFBundleDevelopmentRegion</key>
-            <string>zh_CN</string>
-            <key>CFBundleExecutable</key>
-            <string>chat-client</string>
-            <key>CFBundleIconFile</key>
-            <string>AppIcon</string>
-            <key>CFBundleIdentifier</key>
-            <string>com.chatp2p.desktop</string>
-            <key>CFBundleInfoDictionaryVersion</key>
-            <string>6.0</string>
-            <key>CFBundleName</key>
-            <string>微连 ChatP2P</string>
-            <key>CFBundleDisplayName</key>
-            <string>微连 ChatP2P</string>
-            <key>CFBundlePackageType</key>
-            <string>APPL</string>
-            <key>CFBundleShortVersionString</key>
-            <string>${VERSION}</string>
-            <key>CFBundleVersion</key>
-            <string>${VERSION}</string>
-            <key>LSMinimumSystemVersion</key>
-            <string>12.0</string>
-            <key>NSHighResolutionCapable</key>
-            <true/>
-          </dict>
-          </plist>
-          EOF
-
-          codesign --force --deep --sign - "$APP_DIR"
-
-          ln -s /Applications "$DMG_STAGE/Applications"
-          hdiutil create \
-            -volname "ChatP2P" \
-            -srcfolder "$DMG_STAGE" \
-            -ov \
-            -format UDZO \
-            "dist/chat-client-macos-arm64.dmg"
-
-      - name: Upload macOS client artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: chat-client-macos-arm64
-          path: dist/chat-client-macos-arm64.dmg
-          if-no-files-found: error
+    uses: ./.github/workflows/build-client-macos.yml
+    with:
+      version: ${{ inputs.version || '0.1.0' }}
+      macos_runner: ${{ inputs.macos_runner || 'macos-15' }}
 
   # ---------------------------------------------------------------------------
-  # 5. 汇总校验并发布 GitHub Release（仅在推送 v* 标签时触发，含 Linux/Windows）
+  # 3. 汇总校验并发布 GitHub Release（仅在推送 v* 标签时触发，含 Linux/Windows）
   # ---------------------------------------------------------------------------
   release:
     name: Publish GitHub Release
