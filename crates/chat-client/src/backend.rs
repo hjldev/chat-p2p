@@ -1,5 +1,4 @@
 use crate::app_state::{FileTransferItem, FileTransferStatus, PeerP2pStatus, TransferDirection};
-use chat_p2p::transfer::compute_file_sha256;
 use chat_p2p::{P2pEngine, P2pEvent};
 use chat_protocol::{
     ChatMessage, ClientPacket, ConversationSummary, FriendInfo, FriendRequestItem, NatType,
@@ -487,8 +486,28 @@ async fn run_backend(
                                 .unwrap_or("file.bin")
                                 .to_string();
 
-                            let (file_size, file_sha256) = match compute_file_sha256(&file_path).await {
-                                Ok(v) => v,
+                            // Only verify file readability & size via fast metadata syscall (<1ms)
+                            // so large files appear in the chat immediately; SHA-256 is computed
+                            // on the fly in a single pass while streaming over P2P QUIC.
+                            let file_size = match tokio::fs::File::open(&file_path).await {
+                                Ok(file) => match file.metadata().await {
+                                    Ok(meta) if meta.is_file() => meta.len(),
+                                    Ok(_) => {
+                                        let _ = ui_c.unbounded_send(UiEvent::Toast {
+                                            message: "仅支持发送普通文件，暂不支持直接发送文件夹"
+                                                .to_string(),
+                                            is_error: true,
+                                        });
+                                        return;
+                                    }
+                                    Err(e) => {
+                                        let _ = ui_c.unbounded_send(UiEvent::Toast {
+                                            message: format!("无法读取本地文件信息: {e}"),
+                                            is_error: true,
+                                        });
+                                        return;
+                                    }
+                                },
                                 Err(e) => {
                                     let _ = ui_c.unbounded_send(UiEvent::Toast {
                                         message: format!("无法读取本地文件: {e}"),
@@ -497,6 +516,7 @@ async fn run_backend(
                                     return;
                                 }
                             };
+                            let file_sha256 = String::new();
 
                             let session_id = Uuid::new_v4().to_string();
                             let transfer_id = Uuid::new_v4().to_string();

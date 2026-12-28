@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use tokio::fs::File;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-const CHUNK_SIZE: usize = 64 * 1024; // 64 KiB chunks over QUIC stream
+const CHUNK_SIZE: usize = 256 * 1024; // 256 KiB chunks over QUIC stream for high large-file throughput
 const MAX_FRAME_LEN: usize = 256 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -21,6 +21,8 @@ pub enum DirectStreamHeader {
         from_user_id: String,
         file_name: String,
         file_size: u64,
+        /// Optional pre-computed SHA-256 hex digest. When empty, sender streams a
+        /// `TransferDigestTrailer` frame immediately after the `file_size` payload bytes.
         file_sha256: String,
     },
 }
@@ -31,6 +33,13 @@ pub enum DirectStreamReply {
     ProbeOk,
     Accepted,
     Rejected { reason: String },
+}
+
+/// Trailing SHA-256 digest frame sent immediately after exact `file_size` bytes when the sender
+/// skips pre-transfer hashing (leaving `DirectStreamHeader::FileOffer::file_sha256` empty).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TransferDigestTrailer {
+    pub file_sha256: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -89,29 +98,70 @@ pub async fn compute_file_sha256(path: &Path) -> Result<(u64, String)> {
     Ok((size, hex::encode(hasher.finalize())))
 }
 
-/// Stream file bytes from disk into an accepted QUIC direct stream with live progress callbacks.
+/// Stream exact `file_size` bytes from disk into an accepted QUIC direct stream with live progress
+/// callbacks while computing SHA-256 on the fly in a single pass.
+///
+/// When `send_trailer` is true (sender left `FileOffer::file_sha256` empty so large files appear
+/// in the chat timeline immediately), writes a `TransferDigestTrailer` frame immediately after the
+/// payload bytes before finishing the stream.
 pub async fn stream_file_to_peer<F>(
     send: &mut quinn::SendStream,
     file_path: &Path,
     file_size: u64,
+    send_trailer: bool,
     mut on_progress: F,
-) -> Result<()>
+) -> Result<String>
 where
     F: FnMut(u64, f64),
 {
-    let mut file = File::open(file_path)
-        .await
-        .with_context(|| format!("open file for P2P transfer {}", file_path.display()))?;
+    let mut file = match File::open(file_path).await {
+        Ok(f) => f,
+        Err(e) => {
+            let _ = send.reset(1u32.into());
+            return Err(e).with_context(|| format!("open file for P2P transfer {}", file_path.display()));
+        }
+    };
+    let current_len = match file.metadata().await {
+        Ok(meta) => meta.len(),
+        Err(e) => {
+            let _ = send.reset(1u32.into());
+            return Err(e).with_context(|| format!("stat file for P2P transfer {}", file_path.display()));
+        }
+    };
+    if current_len != file_size {
+        let _ = send.reset(1u32.into());
+        return Err(anyhow!(
+            "本地文件在传输前大小发生变化（原 {} 字节，现 {} 字节），请重新发送",
+            file_size,
+            current_len
+        ));
+    }
+
+    let mut hasher = Sha256::new();
     let mut buf = vec![0u8; CHUNK_SIZE];
     let mut sent_bytes: u64 = 0;
     let started = Instant::now();
     let mut last_emit = Instant::now();
 
-    loop {
-        let n = file.read(&mut buf).await?;
+    while sent_bytes < file_size {
+        let remaining = (file_size - sent_bytes).min(buf.len() as u64) as usize;
+        let n = match file.read(&mut buf[..remaining]).await {
+            Ok(n) => n,
+            Err(e) => {
+                let _ = send.reset(1u32.into());
+                return Err(e.into());
+            }
+        };
         if n == 0 {
-            break;
+            let _ = send.reset(1u32.into());
+            return Err(anyhow!(
+                "本地文件在传输过程中被截断（预期 {} 字节，仅读取 {} 字节）",
+                file_size,
+                sent_bytes
+            ));
         }
+
+        hasher.update(&buf[..n]);
         send.write_all(&buf[..n]).await?;
         sent_bytes += n as u64;
 
@@ -123,11 +173,33 @@ where
         }
     }
 
+    if file_size == 0 {
+        on_progress(0, 0.0);
+    }
+
+    let actual_sha256 = hex::encode(hasher.finalize());
+    if send_trailer {
+        write_json_frame(
+            send,
+            &TransferDigestTrailer {
+                file_sha256: actual_sha256.clone(),
+            },
+        )
+        .await
+        .context("write streaming SHA-256 digest trailer")?;
+    }
+
     send.finish().context("finish QUIC file send stream")?;
-    Ok(())
+    Ok(actual_sha256)
 }
 
-/// Receive file bytes directly from a QUIC stream to disk, verifying SHA-256 along the way.
+/// Receive exact `expected_size` file bytes directly from a QUIC stream to disk, verifying SHA-256
+/// along the way.
+///
+/// - When `expected_sha256` is non-empty, verifies against that pre-computed digest and ensures no
+///   unexpected trailing bytes exist on the stream.
+/// - When `expected_sha256` is empty (zero-delay streaming mode), reads `TransferDigestTrailer`
+///   immediately following the exact `expected_size` bytes and verifies against its SHA-256.
 pub async fn receive_file_from_peer<F>(
     recv: &mut quinn::RecvStream,
     downloads_dir: &Path,
@@ -155,12 +227,24 @@ where
     let started = Instant::now();
     let mut last_emit = Instant::now();
 
-    loop {
-        let chunk = recv.read(&mut buf).await?;
+    while received_bytes < expected_size {
+        let remaining = (expected_size - received_bytes).min(buf.len() as u64) as usize;
+        let chunk = match recv.read(&mut buf[..remaining]).await {
+            Ok(c) => c,
+            Err(e) => {
+                drop(file);
+                let _ = tokio::fs::remove_file(&save_path).await;
+                return Err(e.into());
+            }
+        };
         match chunk {
             Some(0) => continue,
             Some(n) => {
-                file.write_all(&buf[..n]).await?;
+                if let Err(e) = file.write_all(&buf[..n]).await {
+                    drop(file);
+                    let _ = tokio::fs::remove_file(&save_path).await;
+                    return Err(e.into());
+                }
                 hasher.update(&buf[..n]);
                 received_bytes += n as u64;
 
@@ -177,7 +261,11 @@ where
         }
     }
 
-    file.flush().await?;
+    if let Err(e) = file.flush().await {
+        drop(file);
+        let _ = tokio::fs::remove_file(&save_path).await;
+        return Err(e.into());
+    }
     drop(file);
 
     if received_bytes != expected_size {
@@ -189,8 +277,41 @@ where
         ));
     }
 
+    if expected_size == 0 {
+        on_progress(0, 0.0);
+    }
+
+    let expected_digest = if expected_sha256.is_empty() {
+        let trailer: TransferDigestTrailer = match read_json_frame(recv).await {
+            Ok(t) => t,
+            Err(e) => {
+                let _ = tokio::fs::remove_file(&save_path).await;
+                return Err(e.context("读取文件尾部 SHA-256 校验帧失败"));
+            }
+        };
+        if trailer.file_sha256.is_empty() {
+            let _ = tokio::fs::remove_file(&save_path).await;
+            return Err(anyhow!("发送方未提供有效的文件 SHA-256 校验值"));
+        }
+        trailer.file_sha256
+    } else {
+        let mut extra = [0u8; 1];
+        match recv.read(&mut extra).await {
+            Ok(Some(n)) if n > 0 => {
+                let _ = tokio::fs::remove_file(&save_path).await;
+                return Err(anyhow!("文件流包含多余数据，超出预期 {} 字节", expected_size));
+            }
+            Ok(_) => {}
+            Err(e) => {
+                let _ = tokio::fs::remove_file(&save_path).await;
+                return Err(e.into());
+            }
+        }
+        expected_sha256.to_string()
+    };
+
     let actual_sha256 = hex::encode(hasher.finalize());
-    if actual_sha256 != expected_sha256 {
+    if actual_sha256 != expected_digest {
         let _ = tokio::fs::remove_file(&save_path).await;
         return Err(anyhow!("文件 SHA-256 校验失败，已清理损坏文件"));
     }

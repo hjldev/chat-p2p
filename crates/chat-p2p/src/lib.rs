@@ -710,6 +710,7 @@ impl P2pEngine {
             }
         };
 
+        let send_trailer = file_sha256.is_empty();
         let header = DirectStreamHeader::FileOffer {
             session_id,
             transfer_id: transfer_id.clone(),
@@ -786,15 +787,21 @@ impl P2pEngine {
         let event_tx = self.inner.event_tx.clone();
         let tid_prog = transfer_id.clone();
         let pid_prog = peer_user_id.clone();
-        if let Err(e) = stream_file_to_peer(&mut send, &file_path, file_size, |sent, speed_bps| {
-            let _ = event_tx.send(P2pEvent::TransferProgress {
-                transfer_id: tid_prog.clone(),
-                peer_user_id: pid_prog.clone(),
-                transferred_bytes: sent,
-                total_bytes: file_size,
-                speed_bps,
-            });
-        })
+        if let Err(e) = stream_file_to_peer(
+            &mut send,
+            &file_path,
+            file_size,
+            send_trailer,
+            |sent, speed_bps| {
+                let _ = event_tx.send(P2pEvent::TransferProgress {
+                    transfer_id: tid_prog.clone(),
+                    peer_user_id: pid_prog.clone(),
+                    transferred_bytes: sent,
+                    total_bytes: file_size,
+                    speed_bps,
+                });
+            },
+        )
         .await
         {
             let _ = self.inner.event_tx.send(P2pEvent::TransferFailed {
@@ -1458,6 +1465,126 @@ mod tests {
         );
         t_home2.await.unwrap();
         assert_eq!(tokio::fs::read(saved2.unwrap()).await.unwrap(), payload);
+
+        let _ = tokio::fs::remove_dir_all(&tmp).await;
+    }
+
+    #[tokio::test]
+    async fn streaming_trailer_sha256_file_transfer_and_empty_file() {
+        let tmp = std::env::temp_dir().join(format!("chat_p2p_stream_sha_{}", uuid::Uuid::new_v4()));
+        let dir_a = tmp.join("a");
+        let dir_b = tmp.join("b");
+        tokio::fs::create_dir_all(&dir_a).await.unwrap();
+        tokio::fs::create_dir_all(&dir_b).await.unwrap();
+
+        // Multi-chunk (> 256 KiB * 3) file sent with empty pre-computed SHA-256 (streaming trailer).
+        let big_file = dir_a.join("large_archive.bin");
+        let big_payload: Vec<u8> = (0..(900 * 1024 + 137)).map(|i| ((i * 29 + 7) % 256) as u8).collect();
+        tokio::fs::write(&big_file, &big_payload).await.unwrap();
+
+        // 0-byte empty file sent with empty pre-computed SHA-256.
+        let empty_file = dir_a.join("empty.txt");
+        tokio::fs::write(&empty_file, &[]).await.unwrap();
+
+        let (peer_a, mut rx_a) = P2pEngine::start_with_options(
+            "127.0.0.1:0".parse().unwrap(),
+            None,
+            None,
+            false,
+            None,
+            dir_a.clone(),
+        )
+        .unwrap();
+        let (peer_b, mut rx_b) = P2pEngine::start_with_options(
+            "127.0.0.1:0".parse().unwrap(),
+            None,
+            None,
+            false,
+            None,
+            dir_b.clone(),
+        )
+        .unwrap();
+
+        let cand_a = peer_a.discover_candidates().await;
+        let cand_b = peer_b.discover_candidates().await;
+
+        for (file_path, file_name, expected_bytes) in [
+            (big_file.clone(), "large_archive.bin", big_payload.as_slice()),
+            (empty_file.clone(), "empty.txt", &[][..]),
+        ] {
+            let sid = uuid::Uuid::new_v4().to_string();
+            let tid = uuid::Uuid::new_v4().to_string();
+            let file_size = expected_bytes.len() as u64;
+
+            let b_eng = peer_b.clone();
+            let b_sid = sid.clone();
+            let ca = cand_a.clone();
+            let b_punch = tokio::spawn(async move {
+                b_eng.punch_hole(&b_sid, &ca, Duration::from_secs(3)).await
+            });
+
+            let a_eng = peer_a.clone();
+            let a_sid = sid.clone();
+            let a_tid = tid.clone();
+            let cb = cand_b.clone();
+            let b_cert = peer_b.cert_sha256().to_string();
+            let fname = file_name.to_string();
+            let a_send = tokio::spawn(async move {
+                a_eng
+                    .send_file_direct(
+                        a_sid,
+                        a_tid,
+                        "alice".into(),
+                        "bob".into(),
+                        NatType::Cone,
+                        NatType::Cone,
+                        cb,
+                        b_cert,
+                        file_path,
+                        fname,
+                        file_size,
+                        String::new(), // zero-delay streaming SHA-256 trailer mode!
+                        Duration::from_secs(3),
+                    )
+                    .await;
+            });
+
+            let mut saved = None;
+            while let Ok(Some(ev)) = tokio::time::timeout(Duration::from_secs(6), rx_b.recv()).await {
+                match ev {
+                    P2pEvent::IncomingFileOffer { transfer_id, .. } if transfer_id == tid => {
+                        assert!(peer_b.respond_incoming_file(&transfer_id, true).await);
+                    }
+                    P2pEvent::TransferCompleted {
+                        transfer_id,
+                        saved_path,
+                        ..
+                    } if transfer_id == tid => {
+                        saved = saved_path;
+                        break;
+                    }
+                    P2pEvent::TransferFailed { reason, .. } => {
+                        panic!("streaming trailer transfer failed for {file_name}: {reason}");
+                    }
+                    _ => {}
+                }
+            }
+            b_punch.await.unwrap().expect("punch should succeed");
+            a_send.await.unwrap();
+
+            let mut sender_ok = false;
+            while let Ok(Some(ev)) = tokio::time::timeout(Duration::from_secs(2), rx_a.recv()).await {
+                if let P2pEvent::TransferCompleted { transfer_id, .. } = ev {
+                    if transfer_id == tid {
+                        sender_ok = true;
+                        break;
+                    }
+                }
+            }
+            assert!(sender_ok, "sender must receive verified completion ack for {file_name}");
+            let saved_path = saved.expect("receiver must save file");
+            assert_eq!(tokio::fs::read(&saved_path).await.unwrap(), expected_bytes);
+        }
 
         let _ = tokio::fs::remove_dir_all(&tmp).await;
     }
