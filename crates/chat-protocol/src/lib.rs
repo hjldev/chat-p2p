@@ -2,6 +2,7 @@ pub mod binary;
 pub mod models;
 pub mod secure_tcp;
 pub mod udp;
+pub mod vault;
 pub mod ws;
 
 pub use binary::{BinaryCodecError, BinaryPacket};

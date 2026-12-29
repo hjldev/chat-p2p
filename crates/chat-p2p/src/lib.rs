@@ -22,10 +22,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use stun::{DiscoveryResult, Rfc5389WaiterMap, StunWaiterMap, gather_candidates_and_nat};
 use tokio::net::UdpSocket;
-use tokio::sync::{Mutex, RwLock, mpsc, oneshot};
+use tokio::sync::{Mutex, RwLock, mpsc, oneshot, watch};
 use transfer::{
-    DirectStreamHeader, DirectStreamReply, TransferCompleteAck, read_json_frame,
-    receive_file_from_peer, stream_file_to_peer, write_json_frame,
+    DirectStreamHeader, DirectStreamReply, QUIC_CANCEL_CODE, StreamTransferError,
+    TransferCompleteAck, is_peer_cancel_error, read_json_frame, receive_file_from_peer,
+    stream_file_to_peer, wait_cancelled, write_json_frame,
 };
 
 /// Events emitted by the P2P engine to the chat client / UI layer.
@@ -84,6 +85,12 @@ pub enum P2pEvent {
         peer_user_id: String,
         reason: String,
     },
+    /// File transfer cancelled by local user or remote peer.
+    TransferCancelled {
+        transfer_id: String,
+        peer_user_id: String,
+        reason: String,
+    },
     /// Direct connection or transfer failed (never falls back to server file relay!).
     TransferFailed {
         transfer_id: String,
@@ -115,6 +122,10 @@ struct P2pInner {
     event_tx: mpsc::UnboundedSender<P2pEvent>,
     /// Receiver user accept/reject oneshot decisions keyed by `transfer_id`.
     incoming_decisions: Mutex<HashMap<String, oneshot::Sender<bool>>>,
+    /// Active file transfer cancellation channels keyed by `transfer_id`.
+    transfer_cancels: Mutex<HashMap<String, watch::Sender<bool>>>,
+    /// Transfer IDs cancelled before their active transfer loop registered a channel.
+    cancelled_transfers: Mutex<HashSet<String>>,
 }
 
 impl P2pEngine {
@@ -183,6 +194,8 @@ impl P2pEngine {
             downloads_dir,
             event_tx,
             incoming_decisions: Mutex::new(HashMap::new()),
+            transfer_cancels: Mutex::new(HashMap::new()),
+            cancelled_transfers: Mutex::new(HashSet::new()),
         });
 
         let engine = Self { inner };
@@ -348,8 +361,16 @@ impl P2pEngine {
                         let peer_addr = conn.remote_address();
                         while let Ok((send, recv)) = conn.accept_bi().await {
                             let inner_stream = inner.clone();
+                            let conn_stream = conn.clone();
                             tokio::spawn(async move {
-                                handle_incoming_stream(inner_stream, peer_addr, send, recv).await;
+                                handle_incoming_stream(
+                                    inner_stream,
+                                    conn_stream,
+                                    peer_addr,
+                                    send,
+                                    recv,
+                                )
+                                .await;
                             });
                         }
                     }
@@ -648,36 +669,106 @@ impl P2pEngine {
         file_size: u64,
         file_sha256: String,
     ) {
+        let cancel_code = quinn::VarInt::from_u32(QUIC_CANCEL_CODE);
+        let mut cancel_rx = self.register_transfer_cancel(&transfer_id).await;
+        if *cancel_rx.borrow() {
+            self.clear_transfer_cancel(&transfer_id).await;
+            let _ = self.inner.event_tx.send(P2pEvent::TransferCancelled {
+                transfer_id,
+                peer_user_id,
+                reason: "已取消发送".to_string(),
+            });
+            return;
+        }
+
         let session_id = params.session_id.clone();
-        let punched = match self
-            .punch_hole_progressive(peer_user_id.clone(), params)
-            .await
-        {
-            Ok(p) => p,
-            Err(reason) => {
-                let _ = self.inner.event_tx.send(P2pEvent::TransferFailed {
+        let punched = tokio::select! {
+            biased;
+            _ = wait_cancelled(&mut cancel_rx) => {
+                self.clear_transfer_cancel(&transfer_id).await;
+                let _ = self.inner.event_tx.send(P2pEvent::TransferCancelled {
                     transfer_id,
                     peer_user_id,
-                    reason,
+                    reason: "已取消发送".to_string(),
                 });
                 return;
+            }
+            res = self.punch_hole_progressive(peer_user_id.clone(), params) => match res {
+                Ok(p) => p,
+                Err(reason) => {
+                    self.clear_transfer_cancel(&transfer_id).await;
+                    let _ = self.inner.event_tx.send(P2pEvent::TransferFailed {
+                        transfer_id,
+                        peer_user_id,
+                        reason,
+                    });
+                    return;
+                }
             }
         };
 
-        let (conn, ephemeral_guard) = match self
-            .connect_direct_quic_on(&punched, &peer_cert_sha256, Duration::from_secs(5))
-            .await
-        {
-            Ok(c) => c,
-            Err(e) => {
-                let _ = self.inner.event_tx.send(P2pEvent::TransferFailed {
+        let (conn, ephemeral_guard) = tokio::select! {
+            biased;
+            _ = wait_cancelled(&mut cancel_rx) => {
+                self.clear_transfer_cancel(&transfer_id).await;
+                let _ = self.inner.event_tx.send(P2pEvent::TransferCancelled {
                     transfer_id,
                     peer_user_id,
-                    reason: format!("P2P 直连握手失败（无法直接传输文件）: {e}"),
+                    reason: "已取消发送".to_string(),
                 });
                 return;
             }
+            res = self.connect_direct_quic_on(&punched, &peer_cert_sha256, Duration::from_secs(5)) => match res {
+                Ok(c) => c,
+                Err(e) => {
+                    self.clear_transfer_cancel(&transfer_id).await;
+                    let _ = self.inner.event_tx.send(P2pEvent::TransferFailed {
+                        transfer_id,
+                        peer_user_id,
+                        reason: format!("P2P 直连握手失败（无法直接传输文件）: {e}"),
+                    });
+                    return;
+                }
+            }
         };
+
+        let finish_cleanup = |conn: quinn::Connection,
+                              ep_guard: Option<(quinn::Endpoint, tokio::task::JoinHandle<()>)>,
+                              code: quinn::VarInt,
+                              reason: &'static [u8]| {
+            conn.close(code, reason);
+            if let Some((ep, ctrl)) = ep_guard {
+                ep.close(code, reason);
+                ctrl.abort();
+            }
+        };
+
+        // For local cancellation after sending reliable `RESET_STREAM` / `STOP_SENDING` frames,
+        // keep the connection alive briefly (up to 300ms) so QUIC reliably delivers the cancel
+        // error code to the peer without triggering a racey Stateless Reset on in-flight packets.
+        let finish_cancel_graceful =
+            |conn: quinn::Connection,
+             ep_guard: Option<(quinn::Endpoint, tokio::task::JoinHandle<()>)>| {
+                tokio::spawn(async move {
+                    let _ = tokio::time::timeout(Duration::from_millis(300), conn.closed()).await;
+                    conn.close(cancel_code, b"cancelled");
+                    if let Some((ep, ctrl)) = ep_guard {
+                        ep.close(cancel_code, b"cancelled");
+                        ctrl.abort();
+                    }
+                });
+            };
+
+        if *cancel_rx.borrow() {
+            finish_cleanup(conn, ephemeral_guard, cancel_code, b"cancelled");
+            self.clear_transfer_cancel(&transfer_id).await;
+            let _ = self.inner.event_tx.send(P2pEvent::TransferCancelled {
+                transfer_id,
+                peer_user_id,
+                reason: "已取消发送".to_string(),
+            });
+            return;
+        }
 
         let _ = self.inner.event_tx.send(P2pEvent::DirectLinkEstablished {
             session_id: session_id.clone(),
@@ -687,25 +778,16 @@ impl P2pEngine {
             strategy: punched.strategy,
         });
 
-        let finish_cleanup = |conn: quinn::Connection,
-                              ep_guard: Option<(quinn::Endpoint, tokio::task::JoinHandle<()>)>,
-                              reason: &'static [u8]| {
-            conn.close(0u32.into(), reason);
-            if let Some((ep, ctrl)) = ep_guard {
-                ep.close(0u32.into(), reason);
-                ctrl.abort();
-            }
-        };
-
         let (mut send, mut recv) = match conn.open_bi().await {
             Ok(s) => s,
             Err(e) => {
+                self.clear_transfer_cancel(&transfer_id).await;
                 let _ = self.inner.event_tx.send(P2pEvent::TransferFailed {
                     transfer_id,
                     peer_user_id,
                     reason: format!("创建 QUIC 文件流失败: {e}"),
                 });
-                finish_cleanup(conn, ephemeral_guard, b"open-err");
+                finish_cleanup(conn, ephemeral_guard, 0u32.into(), b"open-err");
                 return;
             }
         };
@@ -719,41 +801,83 @@ impl P2pEngine {
             file_size,
             file_sha256,
         };
-        if let Err(e) = write_json_frame(&mut send, &header).await {
+        let offer_res = tokio::select! {
+            biased;
+            _ = wait_cancelled(&mut cancel_rx) => {
+                let _ = send.reset(cancel_code);
+                let _ = recv.stop(cancel_code);
+                finish_cancel_graceful(conn, ephemeral_guard);
+                self.clear_transfer_cancel(&transfer_id).await;
+                let _ = self.inner.event_tx.send(P2pEvent::TransferCancelled {
+                    transfer_id,
+                    peer_user_id,
+                    reason: "已取消发送".to_string(),
+                });
+                return;
+            }
+            res = write_json_frame(&mut send, &header) => res,
+        };
+        if let Err(e) = offer_res {
+            self.clear_transfer_cancel(&transfer_id).await;
             let _ = self.inner.event_tx.send(P2pEvent::TransferFailed {
                 transfer_id,
                 peer_user_id,
                 reason: format!("发送文件元数据失败: {e}"),
             });
-            finish_cleanup(conn, ephemeral_guard, b"hdr-err");
+            finish_cleanup(conn, ephemeral_guard, 0u32.into(), b"hdr-err");
             return;
         }
 
-        // Wait up to 5 minutes for the receiver to click "接收文件" or "拒绝".
-        let reply: DirectStreamReply = match tokio::time::timeout(
-            Duration::from_secs(300),
-            read_json_frame(&mut recv),
-        )
-        .await
-        {
-            Ok(Ok(r)) => r,
-            Ok(Err(e)) => {
-                let _ = self.inner.event_tx.send(P2pEvent::TransferFailed {
+        // Wait up to 5 minutes for the receiver to click "接收文件" or "拒绝" (or sender cancels).
+        let reply: DirectStreamReply = tokio::select! {
+            biased;
+            _ = wait_cancelled(&mut cancel_rx) => {
+                let _ = send.reset(cancel_code);
+                let _ = recv.stop(cancel_code);
+                finish_cancel_graceful(conn, ephemeral_guard);
+                self.clear_transfer_cancel(&transfer_id).await;
+                let _ = self.inner.event_tx.send(P2pEvent::TransferCancelled {
                     transfer_id,
                     peer_user_id,
-                    reason: format!("等待对方确认时连接中断: {e}"),
+                    reason: "已取消发送".to_string(),
                 });
-                finish_cleanup(conn, ephemeral_guard, b"reply-err");
                 return;
             }
-            Err(_) => {
-                let _ = self.inner.event_tx.send(P2pEvent::TransferFailed {
-                    transfer_id,
-                    peer_user_id,
-                    reason: "对方长时间未响应文件接收请求，传输已取消".to_string(),
-                });
-                finish_cleanup(conn, ephemeral_guard, b"timeout");
-                return;
+            res = tokio::time::timeout(
+                Duration::from_secs(300),
+                read_json_frame::<DirectStreamReply>(&mut recv),
+            ) => match res {
+                Ok(Ok(r)) => r,
+                Ok(Err(e)) if is_peer_cancel_error(&e) => {
+                    finish_cleanup(conn, ephemeral_guard, cancel_code, b"peer-cancelled");
+                    self.clear_transfer_cancel(&transfer_id).await;
+                    let _ = self.inner.event_tx.send(P2pEvent::TransferCancelled {
+                        transfer_id,
+                        peer_user_id,
+                        reason: "对方已取消接收".to_string(),
+                    });
+                    return;
+                }
+                Ok(Err(e)) => {
+                    self.clear_transfer_cancel(&transfer_id).await;
+                    let _ = self.inner.event_tx.send(P2pEvent::TransferFailed {
+                        transfer_id,
+                        peer_user_id,
+                        reason: format!("等待对方确认时连接中断: {e}"),
+                    });
+                    finish_cleanup(conn, ephemeral_guard, 0u32.into(), b"reply-err");
+                    return;
+                }
+                Err(_) => {
+                    self.clear_transfer_cancel(&transfer_id).await;
+                    let _ = self.inner.event_tx.send(P2pEvent::TransferFailed {
+                        transfer_id,
+                        peer_user_id,
+                        reason: "对方长时间未响应文件接收请求，传输已取消".to_string(),
+                    });
+                    finish_cleanup(conn, ephemeral_guard, 0u32.into(), b"timeout");
+                    return;
+                }
             }
         };
 
@@ -765,21 +889,23 @@ impl P2pEngine {
                 });
             }
             DirectStreamReply::Rejected { reason } => {
+                self.clear_transfer_cancel(&transfer_id).await;
                 let _ = self.inner.event_tx.send(P2pEvent::TransferRejected {
                     transfer_id,
                     peer_user_id,
                     reason,
                 });
-                finish_cleanup(conn, ephemeral_guard, b"rejected");
+                finish_cleanup(conn, ephemeral_guard, 0u32.into(), b"rejected");
                 return;
             }
             DirectStreamReply::ProbeOk => {
+                self.clear_transfer_cancel(&transfer_id).await;
                 let _ = self.inner.event_tx.send(P2pEvent::TransferFailed {
                     transfer_id,
                     peer_user_id,
                     reason: "协议响应不匹配".to_string(),
                 });
-                finish_cleanup(conn, ephemeral_guard, b"proto-err");
+                finish_cleanup(conn, ephemeral_guard, 0u32.into(), b"proto-err");
                 return;
             }
         }
@@ -787,11 +913,12 @@ impl P2pEngine {
         let event_tx = self.inner.event_tx.clone();
         let tid_prog = transfer_id.clone();
         let pid_prog = peer_user_id.clone();
-        if let Err(e) = stream_file_to_peer(
+        if let Err(err) = stream_file_to_peer(
             &mut send,
             &file_path,
             file_size,
             send_trailer,
+            &mut cancel_rx,
             |sent, speed_bps| {
                 let _ = event_tx.send(P2pEvent::TransferProgress {
                     transfer_id: tid_prog.clone(),
@@ -804,53 +931,100 @@ impl P2pEngine {
         )
         .await
         {
-            let _ = self.inner.event_tx.send(P2pEvent::TransferFailed {
-                transfer_id,
-                peer_user_id,
-                reason: format!("直连发送文件中断: {e}"),
-            });
-            finish_cleanup(conn, ephemeral_guard, b"stream-err");
+            self.clear_transfer_cancel(&transfer_id).await;
+            match err {
+                StreamTransferError::LocalCancelled => {
+                    let _ = recv.stop(cancel_code);
+                    let _ = self.inner.event_tx.send(P2pEvent::TransferCancelled {
+                        transfer_id,
+                        peer_user_id,
+                        reason: "已取消发送".to_string(),
+                    });
+                    finish_cancel_graceful(conn, ephemeral_guard);
+                }
+                StreamTransferError::PeerCancelled => {
+                    let _ = self.inner.event_tx.send(P2pEvent::TransferCancelled {
+                        transfer_id,
+                        peer_user_id,
+                        reason: "对方已取消接收".to_string(),
+                    });
+                    finish_cleanup(conn, ephemeral_guard, cancel_code, b"peer-cancelled");
+                }
+                StreamTransferError::Failed(e) => {
+                    let _ = self.inner.event_tx.send(P2pEvent::TransferFailed {
+                        transfer_id,
+                        peer_user_id,
+                        reason: format!("直连发送文件中断: {e}"),
+                    });
+                    finish_cleanup(conn, ephemeral_guard, 0u32.into(), b"stream-err");
+                }
+            }
             return;
         }
 
-        // Wait for receiver's SHA-256 verification ack.
-        match tokio::time::timeout(
-            Duration::from_secs(30),
-            read_json_frame::<TransferCompleteAck>(&mut recv),
-        )
-        .await
-        {
-            Ok(Ok(ack)) if ack.verified => {
-                let _ = self.inner.event_tx.send(P2pEvent::TransferCompleted {
-                    transfer_id,
+        // Wait for receiver's SHA-256 verification ack (still cancellable).
+        tokio::select! {
+            biased;
+            _ = wait_cancelled(&mut cancel_rx) => {
+                let _ = send.reset(cancel_code);
+                let _ = recv.stop(cancel_code);
+                let _ = self.inner.event_tx.send(P2pEvent::TransferCancelled {
+                    transfer_id: transfer_id.clone(),
                     peer_user_id,
-                    saved_path: None,
+                    reason: "已取消发送".to_string(),
                 });
+                finish_cancel_graceful(conn, ephemeral_guard);
             }
-            Ok(Ok(ack)) => {
-                let _ = self.inner.event_tx.send(P2pEvent::TransferFailed {
-                    transfer_id,
-                    peer_user_id,
-                    reason: format!("对方文件校验失败: {}", ack.message),
-                });
-            }
-            Ok(Err(e)) => {
-                let _ = self.inner.event_tx.send(P2pEvent::TransferFailed {
-                    transfer_id,
-                    peer_user_id,
-                    reason: format!("等待对方完成确认失败: {e}"),
-                });
-            }
-            Err(_) => {
-                let _ = self.inner.event_tx.send(P2pEvent::TransferFailed {
-                    transfer_id,
-                    peer_user_id,
-                    reason: "等待对方校验确认超时".to_string(),
-                });
+            ack_res = tokio::time::timeout(
+                Duration::from_secs(30),
+                read_json_frame::<TransferCompleteAck>(&mut recv),
+            ) => {
+                match ack_res {
+                    Ok(Ok(ack)) if ack.verified => {
+                        let _ = self.inner.event_tx.send(P2pEvent::TransferCompleted {
+                            transfer_id: transfer_id.clone(),
+                            peer_user_id,
+                            saved_path: None,
+                        });
+                        finish_cleanup(conn, ephemeral_guard, 0u32.into(), b"done");
+                    }
+                    Ok(Ok(ack)) => {
+                        let _ = self.inner.event_tx.send(P2pEvent::TransferFailed {
+                            transfer_id: transfer_id.clone(),
+                            peer_user_id,
+                            reason: format!("对方文件校验失败: {}", ack.message),
+                        });
+                        finish_cleanup(conn, ephemeral_guard, 0u32.into(), b"verify-err");
+                    }
+                    Ok(Err(e)) if is_peer_cancel_error(&e) => {
+                        let _ = self.inner.event_tx.send(P2pEvent::TransferCancelled {
+                            transfer_id: transfer_id.clone(),
+                            peer_user_id,
+                            reason: "对方已取消接收".to_string(),
+                        });
+                        finish_cleanup(conn, ephemeral_guard, cancel_code, b"peer-cancelled");
+                    }
+                    Ok(Err(e)) => {
+                        let _ = self.inner.event_tx.send(P2pEvent::TransferFailed {
+                            transfer_id: transfer_id.clone(),
+                            peer_user_id,
+                            reason: format!("等待对方完成确认失败: {e}"),
+                        });
+                        finish_cleanup(conn, ephemeral_guard, 0u32.into(), b"ack-err");
+                    }
+                    Err(_) => {
+                        let _ = self.inner.event_tx.send(P2pEvent::TransferFailed {
+                            transfer_id: transfer_id.clone(),
+                            peer_user_id,
+                            reason: "等待对方校验确认超时".to_string(),
+                        });
+                        finish_cleanup(conn, ephemeral_guard, 0u32.into(), b"ack-timeout");
+                    }
+                }
             }
         }
 
-        finish_cleanup(conn, ephemeral_guard, b"done");
+        self.clear_transfer_cancel(&transfer_id).await;
     }
 
     /// Resolve a receiver's Accept / Reject button click for an incoming direct file offer.
@@ -860,6 +1034,49 @@ impl P2pEngine {
         } else {
             false
         }
+    }
+
+    /// Register (or subscribe to an existing) cancellation watch channel for `transfer_id`.
+    /// If `cancel_transfer` was already called before registration, returns a channel pre-set to `true`.
+    pub async fn register_transfer_cancel(&self, transfer_id: &str) -> watch::Receiver<bool> {
+        register_transfer_cancel_inner(&self.inner, transfer_id).await
+    }
+
+    /// Clean up cancellation tracking once a transfer finishes.
+    pub async fn clear_transfer_cancel(&self, transfer_id: &str) {
+        clear_transfer_cancel_inner(&self.inner, transfer_id).await;
+    }
+
+    /// Check whether `transfer_id` has already been cancelled.
+    pub async fn is_transfer_cancelled(&self, transfer_id: &str) -> bool {
+        if self.inner.cancelled_transfers.lock().await.contains(transfer_id) {
+            return true;
+        }
+        self.inner
+            .transfer_cancels
+            .lock()
+            .await
+            .get(transfer_id)
+            .is_some_and(|tx| *tx.borrow())
+    }
+
+    /// Cancel an active or pending file transfer on either the sender or receiver side.
+    pub async fn cancel_transfer(&self, transfer_id: &str) -> bool {
+        let mut notified = false;
+        self.inner
+            .cancelled_transfers
+            .lock()
+            .await
+            .insert(transfer_id.to_string());
+        if let Some(tx) = self.inner.transfer_cancels.lock().await.get(transfer_id) {
+            let _ = tx.send(true);
+            notified = true;
+        }
+        if let Some(dec_tx) = self.inner.incoming_decisions.lock().await.remove(transfer_id) {
+            let _ = dec_tx.send(false);
+            notified = true;
+        }
+        notified
     }
 
     fn spawn_control_dispatcher(&self, mut ctrl_rx: mpsc::UnboundedReceiver<(SocketAddr, Vec<u8>)>) {
@@ -945,8 +1162,16 @@ impl P2pEngine {
                     let peer_addr = conn.remote_address();
                     while let Ok((send, recv)) = conn.accept_bi().await {
                         let inner_stream = inner_conn.clone();
+                        let conn_stream = conn.clone();
                         tokio::spawn(async move {
-                            handle_incoming_stream(inner_stream, peer_addr, send, recv).await;
+                            handle_incoming_stream(
+                                inner_stream,
+                                conn_stream,
+                                peer_addr,
+                                send,
+                                recv,
+                            )
+                            .await;
                         });
                     }
                 });
@@ -955,8 +1180,31 @@ impl P2pEngine {
     }
 }
 
+async fn register_transfer_cancel_inner(
+    inner: &P2pInner,
+    transfer_id: &str,
+) -> watch::Receiver<bool> {
+    let already_cancelled = inner.cancelled_transfers.lock().await.contains(transfer_id);
+    let mut cancels = inner.transfer_cancels.lock().await;
+    if let Some(tx) = cancels.get(transfer_id) {
+        if already_cancelled {
+            let _ = tx.send(true);
+        }
+        return tx.subscribe();
+    }
+    let (tx, rx) = watch::channel(already_cancelled);
+    cancels.insert(transfer_id.to_string(), tx);
+    rx
+}
+
+async fn clear_transfer_cancel_inner(inner: &P2pInner, transfer_id: &str) {
+    inner.transfer_cancels.lock().await.remove(transfer_id);
+    inner.cancelled_transfers.lock().await.remove(transfer_id);
+}
+
 async fn handle_incoming_stream(
     inner: Arc<P2pInner>,
+    conn: quinn::Connection,
     peer_addr: SocketAddr,
     mut send: quinn::SendStream,
     mut recv: quinn::RecvStream,
@@ -982,6 +1230,9 @@ async fn handle_incoming_stream(
             file_size,
             file_sha256,
         } => {
+            let cancel_code = quinn::VarInt::from_u32(QUIC_CANCEL_CODE);
+            let mut cancel_rx = register_transfer_cancel_inner(&inner, &transfer_id).await;
+
             let (dec_tx, dec_rx) = oneshot::channel();
             {
                 inner
@@ -1000,37 +1251,115 @@ async fn handle_incoming_stream(
                 peer_addr,
             });
 
-            let accepted = match tokio::time::timeout(Duration::from_secs(300), dec_rx).await {
-                Ok(Ok(true)) => true,
-                _ => false,
+            // Wait for receiver Accept/Reject, while simultaneously detecting if the sender
+            // cancels or disconnects before the receiver responds.
+            let mut probe_byte = [0u8; 1];
+            let accepted = tokio::select! {
+                biased;
+                res = tokio::time::timeout(Duration::from_secs(300), dec_rx) => match res {
+                    Ok(Ok(true)) => true,
+                    _ => false,
+                },
+                read_res = recv.read(&mut probe_byte) => {
+                    inner.incoming_decisions.lock().await.remove(&transfer_id);
+                    clear_transfer_cancel_inner(&inner, &transfer_id).await;
+                    let is_cancel = matches!(
+                        &read_res,
+                        Err(quinn::ReadError::Reset(code)) if *code == cancel_code
+                    ) || matches!(
+                        &read_res,
+                        Err(quinn::ReadError::ConnectionLost(
+                            quinn::ConnectionError::ApplicationClosed(close)
+                        )) if close.error_code == cancel_code
+                    );
+                    if is_cancel {
+                        conn.close(cancel_code, b"peer-cancelled");
+                        let _ = inner.event_tx.send(P2pEvent::TransferCancelled {
+                            transfer_id,
+                            peer_user_id: from_user_id,
+                            reason: "对方已取消发送".to_string(),
+                        });
+                    } else {
+                        let _ = inner.event_tx.send(P2pEvent::TransferFailed {
+                            transfer_id,
+                            peer_user_id: from_user_id,
+                            reason: "发送方连接已断开".to_string(),
+                        });
+                    }
+                    return;
+                }
             };
+
             inner.incoming_decisions.lock().await.remove(&transfer_id);
 
             if !accepted {
-                let _ = write_json_frame(
-                    &mut send,
-                    &DirectStreamReply::Rejected {
-                        reason: "对方拒绝接收文件".to_string(),
-                    },
-                )
-                .await;
-                let _ = send.finish();
-                let _ = inner.event_tx.send(P2pEvent::TransferRejected {
+                let was_cancelled = *cancel_rx.borrow();
+                clear_transfer_cancel_inner(&inner, &transfer_id).await;
+                if was_cancelled {
+                    let _ = recv.stop(cancel_code);
+                    let _ = send.reset(cancel_code);
+                    let _ = inner.event_tx.send(P2pEvent::TransferCancelled {
+                        transfer_id,
+                        peer_user_id: from_user_id,
+                        reason: "已取消接收".to_string(),
+                    });
+                    tokio::spawn(async move {
+                        let _ = tokio::time::timeout(Duration::from_millis(300), conn.closed()).await;
+                        conn.close(cancel_code, b"cancelled");
+                    });
+                } else {
+                    let _ = write_json_frame(
+                        &mut send,
+                        &DirectStreamReply::Rejected {
+                            reason: "对方拒绝接收文件".to_string(),
+                        },
+                    )
+                    .await;
+                    let _ = send.finish();
+                    let _ = inner.event_tx.send(P2pEvent::TransferRejected {
+                        transfer_id,
+                        peer_user_id: from_user_id,
+                        reason: "已拒绝接收该文件".to_string(),
+                    });
+                }
+                return;
+            }
+
+            if *cancel_rx.borrow() {
+                clear_transfer_cancel_inner(&inner, &transfer_id).await;
+                let _ = recv.stop(cancel_code);
+                let _ = send.reset(cancel_code);
+                conn.close(cancel_code, b"cancelled");
+                let _ = inner.event_tx.send(P2pEvent::TransferCancelled {
                     transfer_id,
                     peer_user_id: from_user_id,
-                    reason: "已拒绝接收该文件".to_string(),
+                    reason: "已取消接收".to_string(),
                 });
                 return;
             }
 
             if let Err(e) = write_json_frame(&mut send, &DirectStreamReply::Accepted).await {
-                let _ = inner.event_tx.send(P2pEvent::TransferFailed {
-                    transfer_id,
-                    peer_user_id: from_user_id,
-                    reason: format!("回复接收确认失败: {e}"),
-                });
+                clear_transfer_cancel_inner(&inner, &transfer_id).await;
+                if is_peer_cancel_error(&e) {
+                    let _ = inner.event_tx.send(P2pEvent::TransferCancelled {
+                        transfer_id,
+                        peer_user_id: from_user_id,
+                        reason: "对方已取消发送".to_string(),
+                    });
+                } else {
+                    let _ = inner.event_tx.send(P2pEvent::TransferFailed {
+                        transfer_id,
+                        peer_user_id: from_user_id,
+                        reason: format!("回复接收确认失败: {e}"),
+                    });
+                }
                 return;
             }
+
+            let _ = inner.event_tx.send(P2pEvent::TransferAccepted {
+                transfer_id: transfer_id.clone(),
+                peer_user_id: from_user_id.clone(),
+            });
 
             let event_tx = inner.event_tx.clone();
             let tid_prog = transfer_id.clone();
@@ -1041,6 +1370,7 @@ async fn handle_incoming_stream(
                 &file_name,
                 file_size,
                 &file_sha256,
+                &mut cancel_rx,
                 |received, speed_bps| {
                     let _ = event_tx.send(P2pEvent::TransferProgress {
                         transfer_id: tid_prog.clone(),
@@ -1054,6 +1384,7 @@ async fn handle_incoming_stream(
             .await
             {
                 Ok(saved_path) => {
+                    clear_transfer_cancel_inner(&inner, &transfer_id).await;
                     let _ = write_json_frame(
                         &mut send,
                         &TransferCompleteAck {
@@ -1069,7 +1400,31 @@ async fn handle_incoming_stream(
                         saved_path: Some(saved_path),
                     });
                 }
-                Err(e) => {
+                Err(StreamTransferError::LocalCancelled) => {
+                    clear_transfer_cancel_inner(&inner, &transfer_id).await;
+                    let _ = send.reset(cancel_code);
+                    let _ = inner.event_tx.send(P2pEvent::TransferCancelled {
+                        transfer_id,
+                        peer_user_id: from_user_id,
+                        reason: "已取消接收".to_string(),
+                    });
+                    tokio::spawn(async move {
+                        let _ = tokio::time::timeout(Duration::from_millis(300), conn.closed()).await;
+                        conn.close(cancel_code, b"cancelled");
+                    });
+                }
+                Err(StreamTransferError::PeerCancelled) => {
+                    clear_transfer_cancel_inner(&inner, &transfer_id).await;
+                    let _ = send.reset(cancel_code);
+                    conn.close(cancel_code, b"peer-cancelled");
+                    let _ = inner.event_tx.send(P2pEvent::TransferCancelled {
+                        transfer_id,
+                        peer_user_id: from_user_id,
+                        reason: "对方已取消发送".to_string(),
+                    });
+                }
+                Err(StreamTransferError::Failed(e)) => {
+                    clear_transfer_cancel_inner(&inner, &transfer_id).await;
                     let _ = write_json_frame(
                         &mut send,
                         &TransferCompleteAck {
@@ -1584,6 +1939,313 @@ mod tests {
             assert!(sender_ok, "sender must receive verified completion ack for {file_name}");
             let saved_path = saved.expect("receiver must save file");
             assert_eq!(tokio::fs::read(&saved_path).await.unwrap(), expected_bytes);
+        }
+
+        let _ = tokio::fs::remove_dir_all(&tmp).await;
+    }
+
+    #[tokio::test]
+    async fn cancel_file_transfer_waiting_accept_and_mid_stream_both_sides() {
+        use tokio::io::AsyncWriteExt;
+
+        let tmp =
+            std::env::temp_dir().join(format!("chat_p2p_cancel_{}", uuid::Uuid::new_v4()));
+        let dir_a = tmp.join("a");
+        let dir_b = tmp.join("b");
+        tokio::fs::create_dir_all(&dir_a).await.unwrap();
+        tokio::fs::create_dir_all(&dir_b).await.unwrap();
+
+        // Create a 64 MiB source file so loopback streaming stays mid-flight long enough
+        // to deterministically exercise mid-transfer cancellation on both sides.
+        let big_file = dir_a.join("huge_video.bin");
+        let file_size: u64 = 64 * 1024 * 1024;
+        {
+            let mut f = tokio::fs::File::create(&big_file).await.unwrap();
+            let block = vec![0xABu8; 1024 * 1024];
+            for _ in 0..64 {
+                f.write_all(&block).await.unwrap();
+            }
+            f.flush().await.unwrap();
+        }
+
+        let (peer_a, mut rx_a) = P2pEngine::start_with_options(
+            "127.0.0.1:0".parse().unwrap(),
+            None,
+            None,
+            false,
+            None,
+            dir_a.clone(),
+        )
+        .unwrap();
+        let (peer_b, mut rx_b) = P2pEngine::start_with_options(
+            "127.0.0.1:0".parse().unwrap(),
+            None,
+            None,
+            false,
+            None,
+            dir_b.clone(),
+        )
+        .unwrap();
+
+        let cand_a = peer_a.discover_candidates().await;
+        let cand_b = peer_b.discover_candidates().await;
+
+        // ---- Scenario 1: Sender cancels while WaitingAccept (before receiver accepts) ----
+        {
+            let sid = uuid::Uuid::new_v4().to_string();
+            let tid = uuid::Uuid::new_v4().to_string();
+
+            let b_eng = peer_b.clone();
+            let b_sid = sid.clone();
+            let ca = cand_a.clone();
+            let b_punch = tokio::spawn(async move {
+                b_eng.punch_hole(&b_sid, &ca, Duration::from_secs(3)).await
+            });
+
+            let a_eng = peer_a.clone();
+            let a_sid = sid.clone();
+            let a_tid = tid.clone();
+            let cb = cand_b.clone();
+            let b_cert = peer_b.cert_sha256().to_string();
+            let src = big_file.clone();
+            let a_send = tokio::spawn(async move {
+                a_eng
+                    .send_file_direct(
+                        a_sid,
+                        a_tid,
+                        "alice".into(),
+                        "bob".into(),
+                        NatType::Cone,
+                        NatType::Cone,
+                        cb,
+                        b_cert,
+                        src,
+                        "wait_cancel.bin".into(),
+                        file_size,
+                        String::new(),
+                        Duration::from_secs(3),
+                    )
+                    .await;
+            });
+
+            // Wait until receiver sees the incoming offer (WaitingAccept), then sender cancels!
+            let mut receiver_cancelled = false;
+            while let Ok(Some(ev)) = tokio::time::timeout(Duration::from_secs(5), rx_b.recv()).await
+            {
+                match ev {
+                    P2pEvent::IncomingFileOffer { transfer_id, .. } if transfer_id == tid => {
+                        assert!(peer_a.cancel_transfer(&tid).await);
+                    }
+                    P2pEvent::TransferCancelled { transfer_id, .. } if transfer_id == tid => {
+                        receiver_cancelled = true;
+                        break;
+                    }
+                    P2pEvent::TransferFailed { reason, .. } => {
+                        panic!("waiting-accept cancel should not fail receiver: {reason}");
+                    }
+                    _ => {}
+                }
+            }
+            assert!(
+                receiver_cancelled,
+                "receiver must receive TransferCancelled when sender cancels WaitingAccept"
+            );
+            b_punch.await.unwrap().expect("punch should succeed");
+            a_send.await.unwrap();
+
+            let mut sender_cancelled = false;
+            while let Ok(Some(ev)) = tokio::time::timeout(Duration::from_secs(2), rx_a.recv()).await
+            {
+                if matches!(ev, P2pEvent::TransferCancelled { transfer_id, .. } if transfer_id == tid)
+                {
+                    sender_cancelled = true;
+                    break;
+                }
+            }
+            assert!(sender_cancelled, "sender must receive TransferCancelled");
+            while rx_a.try_recv().is_ok() {}
+            while rx_b.try_recv().is_ok() {}
+        }
+
+        // ---- Scenario 2: Sender cancels mid-transfer (Transferring) ----
+        {
+            let sid = uuid::Uuid::new_v4().to_string();
+            let tid = uuid::Uuid::new_v4().to_string();
+
+            let b_eng = peer_b.clone();
+            let b_sid = sid.clone();
+            let ca = cand_a.clone();
+            let b_punch = tokio::spawn(async move {
+                b_eng.punch_hole(&b_sid, &ca, Duration::from_secs(3)).await
+            });
+
+            let a_eng = peer_a.clone();
+            let a_sid = sid.clone();
+            let a_tid = tid.clone();
+            let cb = cand_b.clone();
+            let b_cert = peer_b.cert_sha256().to_string();
+            let src = big_file.clone();
+            let a_send = tokio::spawn(async move {
+                a_eng
+                    .send_file_direct(
+                        a_sid,
+                        a_tid,
+                        "alice".into(),
+                        "bob".into(),
+                        NatType::Cone,
+                        NatType::Cone,
+                        cb,
+                        b_cert,
+                        src,
+                        "sender_mid_cancel.bin".into(),
+                        file_size,
+                        String::new(),
+                        Duration::from_secs(3),
+                    )
+                    .await;
+            });
+
+            let mut receiver_cancelled = false;
+            let mut cancel_triggered = false;
+            while let Ok(Some(ev)) = tokio::time::timeout(Duration::from_secs(6), rx_b.recv()).await
+            {
+                match ev {
+                    P2pEvent::IncomingFileOffer { transfer_id, .. } if transfer_id == tid => {
+                        assert!(peer_b.respond_incoming_file(&tid, true).await);
+                    }
+                    P2pEvent::TransferAccepted { transfer_id, .. }
+                    | P2pEvent::TransferProgress { transfer_id, .. }
+                        if transfer_id == tid && !cancel_triggered =>
+                    {
+                        cancel_triggered = true;
+                        tokio::time::sleep(Duration::from_millis(15)).await;
+                        peer_a.cancel_transfer(&tid).await;
+                    }
+                    P2pEvent::TransferCancelled { transfer_id, .. } if transfer_id == tid => {
+                        receiver_cancelled = true;
+                        break;
+                    }
+                    P2pEvent::TransferCompleted { transfer_id, .. } if transfer_id == tid => {
+                        panic!("transfer completed instead of cancelling mid-stream");
+                    }
+                    P2pEvent::TransferFailed { transfer_id, reason, .. } if transfer_id == tid => {
+                        panic!("sender mid-stream cancel should emit Cancelled, got Failed: {reason}");
+                    }
+                    _ => {}
+                }
+            }
+            assert!(receiver_cancelled, "receiver must receive TransferCancelled");
+            b_punch.await.unwrap().expect("punch should succeed");
+            a_send.await.unwrap();
+
+            let mut sender_cancelled = false;
+            while let Ok(Some(ev)) = tokio::time::timeout(Duration::from_secs(2), rx_a.recv()).await
+            {
+                if matches!(ev, P2pEvent::TransferCancelled { transfer_id, .. } if transfer_id == tid)
+                {
+                    sender_cancelled = true;
+                    break;
+                }
+            }
+            assert!(sender_cancelled, "sender must receive TransferCancelled");
+            assert_eq!(
+                std::fs::read_dir(&dir_b).unwrap().count(),
+                0,
+                "partial file must be cleaned up on receiver after sender cancel"
+            );
+            while rx_a.try_recv().is_ok() {}
+            while rx_b.try_recv().is_ok() {}
+        }
+
+        // ---- Scenario 3: Receiver cancels mid-transfer (Transferring) ----
+        {
+            let sid = uuid::Uuid::new_v4().to_string();
+            let tid = uuid::Uuid::new_v4().to_string();
+
+            let b_eng = peer_b.clone();
+            let b_sid = sid.clone();
+            let ca = cand_a.clone();
+            let b_punch = tokio::spawn(async move {
+                b_eng.punch_hole(&b_sid, &ca, Duration::from_secs(3)).await
+            });
+
+            let a_eng = peer_a.clone();
+            let a_sid = sid.clone();
+            let a_tid = tid.clone();
+            let cb = cand_b.clone();
+            let b_cert = peer_b.cert_sha256().to_string();
+            let src = big_file.clone();
+            let a_send = tokio::spawn(async move {
+                a_eng
+                    .send_file_direct(
+                        a_sid,
+                        a_tid,
+                        "alice".into(),
+                        "bob".into(),
+                        NatType::Cone,
+                        NatType::Cone,
+                        cb,
+                        b_cert,
+                        src,
+                        "receiver_mid_cancel.bin".into(),
+                        file_size,
+                        String::new(),
+                        Duration::from_secs(3),
+                    )
+                    .await;
+            });
+
+            let mut receiver_cancelled = false;
+            let mut cancel_triggered = false;
+            while let Ok(Some(ev)) = tokio::time::timeout(Duration::from_secs(6), rx_b.recv()).await
+            {
+                match ev {
+                    P2pEvent::IncomingFileOffer { transfer_id, .. } if transfer_id == tid => {
+                        assert!(peer_b.respond_incoming_file(&tid, true).await);
+                    }
+                    P2pEvent::TransferAccepted { transfer_id, .. }
+                    | P2pEvent::TransferProgress { transfer_id, .. }
+                        if transfer_id == tid && !cancel_triggered =>
+                    {
+                        cancel_triggered = true;
+                        tokio::time::sleep(Duration::from_millis(15)).await;
+                        peer_b.cancel_transfer(&tid).await;
+                    }
+                    P2pEvent::TransferCancelled { transfer_id, .. } if transfer_id == tid => {
+                        receiver_cancelled = true;
+                        break;
+                    }
+                    P2pEvent::TransferCompleted { transfer_id, .. } if transfer_id == tid => {
+                        panic!("transfer completed instead of cancelling on receiver");
+                    }
+                    P2pEvent::TransferFailed { transfer_id, reason, .. } if transfer_id == tid => {
+                        panic!("receiver mid-stream cancel should emit Cancelled, got Failed: {reason}");
+                    }
+                    _ => {}
+                }
+            }
+            assert!(receiver_cancelled, "receiver must receive TransferCancelled");
+            b_punch.await.unwrap().expect("punch should succeed");
+            a_send.await.unwrap();
+
+            let mut sender_cancelled = false;
+            while let Ok(Some(ev)) = tokio::time::timeout(Duration::from_secs(2), rx_a.recv()).await
+            {
+                if matches!(ev, P2pEvent::TransferCancelled { transfer_id, .. } if transfer_id == tid)
+                {
+                    sender_cancelled = true;
+                    break;
+                }
+            }
+            assert!(
+                sender_cancelled,
+                "sender must receive TransferCancelled when receiver cancels mid-transfer"
+            );
+            assert_eq!(
+                std::fs::read_dir(&dir_b).unwrap().count(),
+                0,
+                "partial file must be cleaned up on receiver after local cancel"
+            );
         }
 
         let _ = tokio::fs::remove_dir_all(&tmp).await;

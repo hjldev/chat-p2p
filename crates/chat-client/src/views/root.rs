@@ -21,6 +21,7 @@ pub struct LaunchConfig {
     pub window_title: String,
     pub config_path: PathBuf,
     pub saved_config: ClientConfig,
+    pub allow_auto_login: bool,
 }
 
 pub struct ChatApp {
@@ -31,6 +32,11 @@ pub struct ChatApp {
     base_window_title: String,
     last_window_title: String,
     alert_seq: u64,
+    toast_seq: u64,
+    /// Password currently being submitted (persisted encrypted only after `AuthOk`).
+    in_flight_password: Option<String>,
+    /// Active logged-in session password (in memory only, used if user re-enables auto-login in Settings).
+    active_password: Option<String>,
 
     // Login / register form inputs
     pub server_input: Entity<InputState>,
@@ -58,6 +64,22 @@ impl ChatApp {
     pub fn new(config: LaunchConfig, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let (backend, mut ui_rx) = BackendHandle::spawn(config.downloads_dir.clone());
 
+        let auto_login_creds = if config.allow_auto_login && config.saved_config.auto_login {
+            config
+                .prefill_username
+                .as_deref()
+                .map(str::trim)
+                .filter(|u| !u.is_empty())
+                .and_then(|u| {
+                    config
+                        .saved_config
+                        .load_saved_password(&config.config_path)
+                        .map(|pw| (u.to_string(), pw))
+                })
+        } else {
+            None
+        };
+
         let server_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .default_value(config.server_url.clone())
@@ -74,9 +96,13 @@ impl ChatApp {
             InputState::new(window, cx).placeholder("请输入显示昵称（如：张三）")
         });
         let password_input = cx.new(|cx| {
-            InputState::new(window, cx)
+            let mut s = InputState::new(window, cx)
                 .placeholder("请输入密码（至少 4 位）")
-                .masked(true)
+                .masked(true);
+            if let Some((_, ref pw)) = auto_login_creds {
+                s = s.default_value(pw.clone());
+            }
+            s
         });
         let invite_code_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("选填：服务器开启邀请码时输入")
@@ -193,8 +219,21 @@ impl ChatApp {
         let mut state = ClientState::default();
         state.current_server_addr = config.server_url.clone();
         state.recent_servers = config.saved_config.recent_servers.clone();
+        state.auto_login = config.saved_config.auto_login;
         state.notifications_enabled = config.saved_config.notifications_enabled;
         state.notification_sound = config.saved_config.notification_sound;
+
+        let mut in_flight_password = None;
+        if let Some((username, password)) = auto_login_creds {
+            state.auth_busy = true;
+            state.auto_logging_in = true;
+            in_flight_password = Some(password.clone());
+            backend.send(BackendCommand::Login {
+                server_url: config.server_url.clone(),
+                username,
+                password,
+            });
+        }
 
         Self {
             state,
@@ -204,6 +243,9 @@ impl ChatApp {
             base_window_title: config.window_title.clone(),
             last_window_title: config.window_title,
             alert_seq: 0,
+            toast_seq: 0,
+            in_flight_password,
+            active_password: None,
             server_input,
             username_input,
             nickname_input,
@@ -315,15 +357,16 @@ impl ChatApp {
             self.state.connected = false;
             self.state.reconnecting = true;
             self.state.reconnect_attempt = 0;
-            self.state.toast = Some((format!("已保存，正在切换到服务器 {addr}..."), false));
+            self.show_toast(format!("已保存，正在切换到服务器 {addr}..."), false, cx);
             self.backend.send(BackendCommand::SwitchServer {
                 server_url: addr,
             });
         } else {
-            self.state.toast = Some((
+            self.show_toast(
                 format!("已保存服务器地址：{addr}（下次重连或启动时生效）"),
                 false,
-            ));
+                cx,
+            );
         }
         cx.notify();
     }
@@ -358,7 +401,9 @@ impl ChatApp {
         self.persist_server_addr(&server_url);
 
         self.state.auth_busy = true;
+        self.state.auto_logging_in = false;
         self.state.auth_error = None;
+        self.in_flight_password = Some(password.clone());
 
         match self.state.auth_mode {
             AuthMode::Login => {
@@ -386,8 +431,52 @@ impl ChatApp {
         cx.notify();
     }
 
-    pub fn logout(&mut self, cx: &mut Context<Self>) {
+    pub fn cancel_auto_login(&mut self, cx: &mut Context<Self>) {
         self.backend.send(BackendCommand::Disconnect);
+        self.state.auth_busy = false;
+        self.state.auto_logging_in = false;
+        self.state.auth_error = None;
+        self.in_flight_password = None;
+        cx.notify();
+    }
+
+    pub fn toggle_auto_login(&mut self, cx: &mut Context<Self>) {
+        let next = !self.state.auto_login;
+        self.state.auto_login = next;
+        self.saved_config.auto_login = next;
+
+        if next {
+            if let (Some(me), Some(pw)) = (
+                self.state.me.as_ref().map(|u| u.username.clone()),
+                self.active_password.clone(),
+            ) {
+                let _ = self
+                    .saved_config
+                    .save_credentials(&self.config_path, &me, &pw);
+                let _ = self.saved_config.save_to(&self.config_path);
+                self.show_toast("已开启自动登录，下次打开客户端将自动登录当前账号", false, cx);
+            } else {
+                let _ = self.saved_config.save_to(&self.config_path);
+            }
+        } else {
+            self.saved_config.clear_saved_password();
+            let _ = self.saved_config.save_to(&self.config_path);
+            if self.state.me.is_some() {
+                self.show_toast("已关闭自动登录，并清除本地已保存的登录凭据", false, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn logout(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.backend.send(BackendCommand::Disconnect);
+        self.in_flight_password = None;
+        self.active_password = None;
+        self.saved_config.clear_saved_password();
+        let _ = self.saved_config.save_to(&self.config_path);
+        self.password_input.update(cx, |input, cx| {
+            input.set_value("", window, cx);
+        });
         self.state.reset_on_logout();
         cx.notify();
     }
@@ -428,14 +517,15 @@ impl ChatApp {
         if !next {
             self.state.incoming_alert = None;
         }
-        self.state.toast = Some((
+        self.show_toast(
             if next {
-                "已开启消息提醒（桌面通知、应用内悬浮提醒与任务栏提示）".to_string()
+                "已开启消息提醒（桌面通知、应用内悬浮提醒与任务栏提示）"
             } else {
-                "已开启消息免打扰（仍保留未读红点与标题栏计数）".to_string()
+                "已开启消息免打扰（仍保留未读红点与标题栏计数）"
             },
             false,
-        ));
+            cx,
+        );
         cx.notify();
     }
 
@@ -471,8 +561,51 @@ impl ChatApp {
             );
             window.request_attention();
         } else {
-            self.state.toast = Some(("当前处于免打扰模式，请先开启消息提醒后再测试".to_string(), true));
+            self.show_toast("当前处于免打扰模式，请先开启消息提醒后再测试", true, cx);
         }
+        cx.notify();
+    }
+
+    /// Show an auto-dismissing top-right toast banner (replaces any active toast and resets timer).
+    pub fn show_toast(
+        &mut self,
+        message: impl Into<String>,
+        is_error: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let duration_ms = if is_error { 5_000 } else { 4_000 };
+        self.show_toast_for(message, is_error, duration_ms, cx);
+    }
+
+    pub fn show_toast_for(
+        &mut self,
+        message: impl Into<String>,
+        is_error: bool,
+        duration_ms: u64,
+        cx: &mut Context<Self>,
+    ) {
+        self.toast_seq = self.toast_seq.wrapping_add(1);
+        let seq = self.toast_seq;
+        self.state.toast = Some((message.into(), is_error));
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(duration_ms))
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.toast_seq == seq && app.state.toast.is_some() {
+                    app.state.toast = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub fn dismiss_toast(&mut self, cx: &mut Context<Self>) {
+        self.toast_seq = self.toast_seq.wrapping_add(1);
+        self.state.toast = None;
         cx.notify();
     }
 
@@ -740,7 +873,7 @@ impl ChatApp {
             to_user_id,
             greeting,
         });
-        self.state.toast = Some(("已发送好友验证请求".to_string(), false));
+        self.show_toast("已发送好友验证请求", false, cx);
         cx.notify();
     }
 
@@ -763,6 +896,19 @@ impl ChatApp {
     ) {
         self.backend
             .send(BackendCommand::RespondIncomingFile { transfer_id, accept });
+        cx.notify();
+    }
+
+    pub fn cancel_file_transfer(
+        &mut self,
+        peer_user_id: String,
+        transfer_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.backend.send(BackendCommand::CancelFileTransfer {
+            peer_user_id,
+            transfer_id,
+        });
         cx.notify();
     }
 
@@ -790,12 +936,40 @@ impl ChatApp {
                     self.state.p2p_status_by_peer.clear();
                 }
 
-                if self.saved_config.last_username.as_deref() != Some(user.username.as_str()) {
+                if let Some(pw) = self.in_flight_password.take() {
+                    self.active_password = Some(pw);
+                }
+
+                self.saved_config.auto_login = self.state.auto_login;
+                if self.state.auto_login {
+                    if let Some(pw) = self.active_password.as_deref() {
+                        if let Err(e) = self.saved_config.save_credentials(
+                            &self.config_path,
+                            &user.username,
+                            pw,
+                        ) {
+                            tracing::warn!("加密保存自动登录凭据失败: {}", e);
+                        }
+                        let _ = self.saved_config.save_to(&self.config_path);
+                    } else if self.saved_config.last_username.as_deref()
+                        != Some(user.username.as_str())
+                    {
+                        self.saved_config.last_username = Some(user.username.clone());
+                        let _ = self.saved_config.save_to(&self.config_path);
+                    }
+                } else {
+                    let needs_save = self.saved_config.last_username.as_deref()
+                        != Some(user.username.as_str())
+                        || self.saved_config.saved_password_enc.is_some();
                     self.saved_config.last_username = Some(user.username.clone());
-                    let _ = self.saved_config.save_to(&self.config_path);
+                    self.saved_config.clear_saved_password();
+                    if needs_save {
+                        let _ = self.saved_config.save_to(&self.config_path);
+                    }
                 }
 
                 self.state.auth_busy = false;
+                self.state.auto_logging_in = false;
                 self.state.auth_error = None;
                 self.state.connected = true;
                 self.state.reconnecting = false;
@@ -803,42 +977,65 @@ impl ChatApp {
                 self.state.reconnect_attempt = 0;
                 self.state.me = Some(user);
                 if was_switching {
-                    self.state.toast = Some((
+                    self.show_toast(
                         format!("已切换并连接到服务器：{}", self.state.current_server_addr),
                         false,
-                    ));
+                        cx,
+                    );
                 } else if was_reconnecting {
-                    self.state.toast = Some((
-                        "已自动重新连接服务器，消息与好友状态已同步".to_string(),
+                    self.show_toast(
+                        "已自动重新连接服务器，消息与好友状态已同步",
                         false,
-                    ));
+                        cx,
+                    );
                 }
             }
             UiEvent::AuthError(msg) => {
                 let was_switching = self.state.switching_server;
+                let was_auto_login = self.state.auto_logging_in;
                 self.state.auth_busy = false;
+                self.state.auto_logging_in = false;
                 self.state.reconnecting = false;
                 self.state.switching_server = false;
                 self.state.connected = false;
+                self.in_flight_password = None;
                 if was_switching {
                     let target = self.state.current_server_addr.clone();
+                    self.active_password = None;
+                    self.saved_config.clear_saved_password();
+                    let _ = self.saved_config.save_to(&self.config_path);
                     self.state.reset_on_logout();
                     self.state.auth_error = Some(format!(
                         "已切换至新服务器（{target}），但自动登录失败：{msg}，请使用该服务器账号登录或注册"
                     ));
                 } else if self.state.me.is_some() {
-                    self.state.toast = Some((format!("自动重连认证失败: {msg}，请重新登录"), true));
+                    self.show_toast(format!("自动重连认证失败: {msg}，请重新登录"), true, cx);
+                } else if was_auto_login {
+                    let is_transient_net = msg.starts_with("无法连接")
+                        || msg.starts_with("连接聊天服务器超时");
+                    if is_transient_net {
+                        self.state.auth_error = Some(format!(
+                            "自动登录暂未连上服务器：{msg}（恢复后直接点击「登录」即可）"
+                        ));
+                    } else {
+                        self.saved_config.clear_saved_password();
+                        let _ = self.saved_config.save_to(&self.config_path);
+                        self.state.auth_error =
+                            Some(format!("自动登录失败，请重新输入密码：{msg}"));
+                    }
                 } else {
                     self.state.auth_error = Some(msg);
                 }
             }
             UiEvent::Disconnected(reason) => {
                 if self.state.me.is_some() {
-                    self.state.toast = Some((reason, true));
+                    self.show_toast(reason, true, cx);
                     self.state.connected = false;
                     self.state.reconnecting = false;
                 } else {
                     self.state.auth_busy = false;
+                    self.state.auto_logging_in = false;
+                    self.in_flight_password = None;
                     self.state.auth_error = Some(reason);
                 }
             }
@@ -857,7 +1054,7 @@ impl ChatApp {
                 }
             }
             UiEvent::Toast { message, is_error } => {
-                self.state.toast = Some((message, is_error));
+                self.show_toast(message, is_error, cx);
             }
             UiEvent::StateSynced {
                 me,
@@ -1138,7 +1335,10 @@ impl ChatApp {
             } => {
                 if let Some(list) = self.state.transfers_by_peer.get_mut(&peer_user_id) {
                     if let Some(item) = list.iter_mut().find(|f| f.transfer_id == transfer_id) {
-                        item.status = status;
+                        // Never allow stale in-flight progress updates to overwrite a terminal state.
+                        if !item.status.is_terminal() || status.is_terminal() {
+                            item.status = status;
+                        }
                     }
                 }
             }
@@ -1168,17 +1368,18 @@ impl Render for ChatApp {
         }
 
         let toast_banner = self.state.toast.clone().map(|(msg, is_err)| {
-            let (bg, border, text_col) = if is_err {
-                (colors::ERR_BG, 0xFFCCC7, colors::ERR_RED)
+            let (bg, border, text_col, hover_bg) = if is_err {
+                (colors::ERR_BG, 0xFFCCC7, colors::ERR_RED, 0xFFE3E0)
             } else {
-                (colors::WECHAT_GREEN_SOFT, 0xB7EB8F, 0x137A3F)
+                (colors::WECHAT_GREEN_SOFT, 0xB7EB8F, 0x137A3F, 0xD9F7BE)
             };
             div()
+                .id("toast-banner")
                 .absolute()
                 .top(px(12.0))
                 .right(px(16.0))
                 .flex()
-                .items_center()
+                .items_start()
                 .gap_2()
                 .px_3()
                 .py_2()
@@ -1187,9 +1388,15 @@ impl Render for ChatApp {
                 .border_1()
                 .border_color(colors::c(border))
                 .shadow_md()
-                .max_w(px(440.0))
+                .max_w(px(460.0))
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.dismiss_toast(cx);
+                }))
                 .child(
                     div()
+                        .flex_1()
+                        .min_w_0()
                         .text_xs()
                         .text_color(colors::c(text_col))
                         .child(msg),
@@ -1197,13 +1404,17 @@ impl Render for ChatApp {
                 .child(
                     div()
                         .id("dismiss-toast")
+                        .flex_shrink_0()
                         .cursor_pointer()
+                        .rounded(px(4.0))
                         .text_xs()
                         .text_color(colors::c(text_col))
-                        .px_1()
+                        .px(px(6.0))
+                        .py(px(1.0))
+                        .hover(move |s| s.bg(colors::c(hover_bg)))
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.state.toast = None;
-                            cx.notify();
+                            cx.stop_propagation();
+                            this.dismiss_toast(cx);
                         }))
                         .child("✕"),
                 )

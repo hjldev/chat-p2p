@@ -67,6 +67,10 @@ pub enum BackendCommand {
         transfer_id: String,
         accept: bool,
     },
+    CancelFileTransfer {
+        peer_user_id: String,
+        transfer_id: String,
+    },
     SetSimulateNatBlock {
         blocked: bool,
     },
@@ -480,6 +484,39 @@ async fn run_backend(
                     BackendCommand::RespondIncomingFile { transfer_id, accept } => {
                         p2p.respond_incoming_file(&transfer_id, accept).await;
                     }
+                    BackendCommand::CancelFileTransfer {
+                        peer_user_id,
+                        transfer_id,
+                    } => {
+                        p2p.cancel_transfer(&transfer_id).await;
+                        // If the transfer is still waiting for signaling response (`P2pPeerAnswer`),
+                        // remove it from `pending_sessions` and immediately mark it Cancelled.
+                        let removed_pending = {
+                            let mut guard = pending_sessions.lock().await;
+                            let matched_sid = guard.iter().find_map(|(sid, s)| match s {
+                                PendingInitiatedSession::FileTransfer {
+                                    transfer_id: tid, ..
+                                } if tid == &transfer_id => Some(sid.clone()),
+                                _ => None,
+                            });
+                            if let Some(sid) = matched_sid {
+                                guard.remove(&sid);
+                                true
+                            } else {
+                                false
+                            }
+                        };
+                        if removed_pending {
+                            p2p.clear_transfer_cancel(&transfer_id).await;
+                            let _ = ui_tx.unbounded_send(UiEvent::FileTransferStatusUpdated {
+                                peer_user_id,
+                                transfer_id,
+                                status: FileTransferStatus::Cancelled {
+                                    reason: "已取消发送".to_string(),
+                                },
+                            });
+                        }
+                    }
                     BackendCommand::ProbeP2p { peer_user_id } => {
                         let Some(ws_tx) = active_ws.as_ref().map(|w| w.out_tx.clone()) else {
                             let _ = ui_tx.unbounded_send(UiEvent::PeerP2pStatusChanged {
@@ -602,6 +639,7 @@ async fn run_backend(
                                     "正在通过 STUN 探测外网地址与 NAT 类型...".to_string(),
                                 ),
                             });
+                            let mut cancel_rx = p2p_c.register_transfer_cancel(&transfer_id).await;
                             let _ = ui_c.unbounded_send(UiEvent::FileTransferUpserted(FileTransferItem {
                                 transfer_id: transfer_id.clone(),
                                 peer_user_id: peer_user_id.clone(),
@@ -615,7 +653,34 @@ async fn run_backend(
                                 created_at_ms: now,
                             }));
 
-                            let discovery = p2p_c.discover_candidates_and_nat().await;
+                            let discovery = tokio::select! {
+                                biased;
+                                _ = chat_p2p::transfer::wait_cancelled(&mut cancel_rx) => {
+                                    p2p_c.clear_transfer_cancel(&transfer_id).await;
+                                    let _ = ui_c.unbounded_send(UiEvent::FileTransferStatusUpdated {
+                                        peer_user_id,
+                                        transfer_id,
+                                        status: FileTransferStatus::Cancelled {
+                                            reason: "已取消发送".to_string(),
+                                        },
+                                    });
+                                    return;
+                                }
+                                d = p2p_c.discover_candidates_and_nat() => d,
+                            };
+
+                            if p2p_c.is_transfer_cancelled(&transfer_id).await {
+                                p2p_c.clear_transfer_cancel(&transfer_id).await;
+                                let _ = ui_c.unbounded_send(UiEvent::FileTransferStatusUpdated {
+                                    peer_user_id,
+                                    transfer_id,
+                                    status: FileTransferStatus::Cancelled {
+                                        reason: "已取消发送".to_string(),
+                                    },
+                                });
+                                return;
+                            }
+
                             pending_c.lock().await.insert(
                                 session_id.clone(),
                                 PendingInitiatedSession::FileTransfer {
@@ -1211,6 +1276,17 @@ fn handle_p2p_event(ev: P2pEvent, ui_tx: &futures_mpsc::UnboundedSender<UiEvent>
                 peer_user_id,
                 transfer_id,
                 status: FileTransferStatus::Rejected { reason },
+            });
+        }
+        P2pEvent::TransferCancelled {
+            transfer_id,
+            peer_user_id,
+            reason,
+        } => {
+            let _ = ui_tx.unbounded_send(UiEvent::FileTransferStatusUpdated {
+                peer_user_id,
+                transfer_id,
+                status: FileTransferStatus::Cancelled { reason },
             });
         }
         P2pEvent::TransferFailed {

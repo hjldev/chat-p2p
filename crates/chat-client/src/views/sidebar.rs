@@ -56,8 +56,7 @@ pub fn render_sidebar(app: &mut ChatApp, cx: &mut Context<ChatApp>) -> impl Into
                                     me.nickname, me.username, srv, nat_label
                                 ),
                             };
-                            this.state.toast = Some((info, false));
-                            cx.notify();
+                            this.show_toast_for(info, false, 6_000, cx);
                         })),
                 )
                 // Chats tab
@@ -225,8 +224,8 @@ pub fn render_sidebar(app: &mut ChatApp, cx: &mut Context<ChatApp>) -> impl Into
                         .rounded(px(8.0))
                         .cursor_pointer()
                         .hover(|s| s.bg(colors::c(colors::SIDEBAR_HOVER)))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.logout(cx);
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.logout(window, cx);
                         }))
                         .child(
                             Icon::new(IconName::LogOut)

@@ -58,8 +58,22 @@ pub enum FileTransferStatus {
     Completed { saved_path: Option<PathBuf> },
     /// Receiver explicitly rejected the file.
     Rejected { reason: String },
+    /// Transfer cancelled by sender or receiver before completion.
+    Cancelled { reason: String },
     /// P2P direct hole punch failed -> strictly refuse file transfer, text chat remains on server.
     FailedDirectUnavailable { reason: String },
+}
+
+impl FileTransferStatus {
+    pub fn is_terminal(&self) -> bool {
+        matches!(
+            self,
+            Self::Completed { .. }
+                | Self::Rejected { .. }
+                | Self::Cancelled { .. }
+                | Self::FailedDirectUnavailable { .. }
+        )
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -121,6 +135,8 @@ impl TimelineItem {
 pub struct ClientState {
     pub auth_mode: AuthMode,
     pub auth_busy: bool,
+    pub auto_login: bool,
+    pub auto_logging_in: bool,
     pub auth_error: Option<String>,
     pub connected: bool,
     pub reconnecting: bool,
@@ -174,6 +190,8 @@ impl Default for ClientState {
         Self {
             auth_mode: AuthMode::Login,
             auth_busy: false,
+            auto_login: true,
+            auto_logging_in: false,
             auth_error: None,
             connected: false,
             reconnecting: false,
@@ -335,6 +353,7 @@ impl ClientState {
         let recent_servers = self.recent_servers.clone();
         let notifications_enabled = self.notifications_enabled;
         let notification_sound = self.notification_sound;
+        let auto_login = self.auto_login;
         *self = Self::default();
         self.simulate_nat_block = nat_block;
         self.local_udp_addr = local_udp;
@@ -344,5 +363,6 @@ impl ClientState {
         self.recent_servers = recent_servers;
         self.notifications_enabled = notifications_enabled;
         self.notification_sound = notification_sound;
+        self.auto_login = auto_login;
     }
 }

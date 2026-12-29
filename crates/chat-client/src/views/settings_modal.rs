@@ -20,6 +20,7 @@ pub fn render_settings_modal(
     let reconnecting = app.state.reconnecting;
     let notifications_enabled = app.state.notifications_enabled;
     let notification_sound = app.state.notification_sound;
+    let auto_login = app.state.auto_login;
     let nat_label = app.state.local_nat_type.label_zh();
     let local_port = app.state.local_udp_addr.map(|a| a.port());
     let reflexive = app.state.reflexive_addr;
@@ -356,7 +357,7 @@ pub fn render_settings_modal(
                                                         colors::c(colors::TEXT_MUTED)
                                                     }),
                                                 )
-                                                .child("消息提醒设置"),
+                                                .child("登录与消息提醒设置"),
                                         )
                                         .child(
                                             Button::new("settings-test-notify")
@@ -372,8 +373,22 @@ pub fn render_settings_modal(
                                     div()
                                         .flex()
                                         .flex_row()
+                                        .flex_wrap()
                                         .items_center()
                                         .gap_2()
+                                        .child(toggle_pill(
+                                            "toggle-auto-login",
+                                            IconName::UserCheck,
+                                            if auto_login {
+                                                "自动登录：已开"
+                                            } else {
+                                                "自动登录：已关"
+                                            },
+                                            auto_login,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.toggle_auto_login(cx);
+                                            }),
+                                        ))
                                         .child(toggle_pill(
                                             "toggle-desktop-notify",
                                             if notifications_enabled {
@@ -382,9 +397,9 @@ pub fn render_settings_modal(
                                                 IconName::BellOff
                                             },
                                             if notifications_enabled {
-                                                "弹窗与任务栏提醒：已开"
+                                                "弹窗提醒：已开"
                                             } else {
-                                                "弹窗与任务栏提醒：已关"
+                                                "弹窗提醒：已关"
                                             },
                                             notifications_enabled,
                                             cx.listener(|this, _, _, cx| {

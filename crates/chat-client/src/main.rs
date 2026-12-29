@@ -63,6 +63,7 @@ struct Args {
     downloads: Option<PathBuf>,
     title: String,
     user: Option<String>,
+    no_auto_login: bool,
 }
 
 fn parse_args() -> Args {
@@ -70,6 +71,7 @@ fn parse_args() -> Args {
     let mut downloads = None;
     let mut title = "微连 ChatP2P".to_string();
     let mut user = None;
+    let mut no_auto_login = false;
 
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -94,9 +96,12 @@ fn parse_args() -> Args {
                     user = Some(v);
                 }
             }
+            "--no-auto-login" => {
+                no_auto_login = true;
+            }
             "-h" | "--help" => {
                 println!(
-                    "chat-client\n  --server <HOST:PORT> Encrypted TCP server addr (default: 127.0.0.1:9000)\n  --downloads <DIR>    P2P received files directory\n  --title <TITLE>      Window title\n  --user <USERNAME>    Prefill username"
+                    "chat-client\n  --server <HOST:PORT> Encrypted TCP server addr (default: 127.0.0.1:9000)\n  --downloads <DIR>    P2P received files directory\n  --title <TITLE>      Window title\n  --user <USERNAME>    Prefill username\n  --no-auto-login      Disable automatic login for this launch"
                 );
                 std::process::exit(0);
             }
@@ -109,6 +114,7 @@ fn parse_args() -> Args {
         downloads,
         title,
         user,
+        no_auto_login,
     }
 }
 
@@ -127,24 +133,34 @@ fn main() {
     });
     let config_path = ClientConfig::default_path();
     let saved_config = ClientConfig::load_from(&config_path);
+    let user_overridden = args
+        .user
+        .as_deref()
+        .is_some_and(|u| saved_config.last_username.as_deref() != Some(u));
+    let allow_auto_login = !args.no_auto_login && !user_overridden;
     let server_url = args
         .server
+        .clone()
         .unwrap_or_else(|| saved_config.server_addr.clone());
     let prefill_username = args
         .user
+        .clone()
         .or_else(|| saved_config.last_username.clone());
 
     let config = LaunchConfig {
         server_url,
-        downloads_dir,
+        downloads_dir: downloads_dir.clone(),
         prefill_username,
         window_title: args.title.clone(),
-        config_path,
+        config_path: config_path.clone(),
         saved_config,
+        allow_auto_login,
     };
     let window_title = args.title;
 
-    let config_for_reopen = config.clone();
+    let reopen_server_arg = args.server;
+    let reopen_user_arg = args.user;
+    let reopen_no_auto_login = args.no_auto_login;
     let title_for_reopen = window_title.clone();
 
     let app = gpui_kit::application().with_assets(AllAssets);
@@ -155,7 +171,24 @@ fn main() {
                 window.activate_window();
             });
         } else {
-            open_main_window(config_for_reopen.clone(), title_for_reopen.clone(), cx);
+            let fresh_saved = ClientConfig::load_from(&config_path);
+            let user_ovr = reopen_user_arg
+                .as_deref()
+                .is_some_and(|u| fresh_saved.last_username.as_deref() != Some(u));
+            let fresh_cfg = LaunchConfig {
+                server_url: reopen_server_arg
+                    .clone()
+                    .unwrap_or_else(|| fresh_saved.server_addr.clone()),
+                downloads_dir: downloads_dir.clone(),
+                prefill_username: reopen_user_arg
+                    .clone()
+                    .or_else(|| fresh_saved.last_username.clone()),
+                window_title: title_for_reopen.clone(),
+                config_path: config_path.clone(),
+                saved_config: fresh_saved,
+                allow_auto_login: !reopen_no_auto_login && !user_ovr,
+            };
+            open_main_window(fresh_cfg, title_for_reopen.clone(), cx);
             cx.activate(true);
         }
     });

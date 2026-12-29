@@ -25,6 +25,8 @@ pub fn render_login(
 ) -> impl IntoElement {
     let is_register = app.state.auth_mode == AuthMode::Register;
     let busy = app.state.auth_busy;
+    let auto_login = app.state.auto_login;
+    let auto_logging_in = app.state.auto_logging_in;
     let recent_servers = app.state.recent_servers.clone();
 
     let wechat_btn_style = ButtonCustomVariant::new(cx)
@@ -177,6 +179,63 @@ pub fn render_login(
                         Input::new(&app.invite_code_input),
                     ))
                 })
+                // Auto-login toggle row
+                .child(
+                    div()
+                        .id("login-auto-login-toggle")
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .cursor_pointer()
+                        .py(px(2.0))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.toggle_auto_login(cx);
+                        }))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .w(px(15.0))
+                                        .h(px(15.0))
+                                        .rounded(px(4.0))
+                                        .border_1()
+                                        .bg(if auto_login {
+                                            colors::c(colors::WECHAT_GREEN)
+                                        } else {
+                                            rgb(0xFFFFFF)
+                                        })
+                                        .border_color(if auto_login {
+                                            colors::c(colors::WECHAT_GREEN)
+                                        } else {
+                                            colors::c(0xC6CBD2)
+                                        })
+                                        .text_size(px(10.0))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(rgb(0xFFFFFF))
+                                        .child(if auto_login { "✓" } else { "" }),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(colors::c(colors::TEXT_PRIMARY))
+                                        .child("下次启动自动登录"),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.0))
+                                .text_color(colors::c(colors::TEXT_MUTED))
+                                .child("本地加密保存"),
+                        ),
+                )
                 // Error box
                 .when_some(app.state.auth_error.clone(), |el, err| {
                     el.child(
@@ -198,7 +257,9 @@ pub fn render_login(
                         .custom(wechat_btn_style)
                         .w_full()
                         .loading(busy)
-                        .label(if is_register {
+                        .label(if auto_logging_in {
+                            "正在自动登录..."
+                        } else if is_register {
                             "注册并登录"
                         } else {
                             "登录"
@@ -207,6 +268,26 @@ pub fn render_login(
                             this.submit_auth(window, cx);
                         })),
                 )
+                // Quick cancel button while auto-logging in so user can switch account anytime
+                .when(auto_logging_in, |el| {
+                    el.child(
+                        div()
+                            .flex()
+                            .justify_center()
+                            .child(
+                                div()
+                                    .id("cancel-auto-login-btn")
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .text_color(colors::c(colors::INFO_BLUE))
+                                    .hover(|s| s.text_color(colors::c(colors::TEXT_PRIMARY)))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.cancel_auto_login(cx);
+                                    }))
+                                    .child("取消自动登录，切换其他账号"),
+                            ),
+                    )
+                })
                 // Local UDP info footer
                 .child(
                     div()

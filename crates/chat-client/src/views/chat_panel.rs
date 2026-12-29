@@ -439,6 +439,7 @@ fn render_file_card(transfer: FileTransferItem, cx: &mut Context<ChatApp>) -> im
     let (ext_label, ext_color) = file_badge_meta(&transfer.file_name);
     let size_text = format_bytes(transfer.file_size);
     let tid = transfer.transfer_id.clone();
+    let peer_id = transfer.peer_user_id.clone();
     let is_incoming = transfer.direction == TransferDirection::Incoming;
     let time_str = format_timestamp_short(transfer.created_at_ms);
 
@@ -452,22 +453,54 @@ fn render_file_card(transfer: FileTransferItem, cx: &mut Context<ChatApp>) -> im
         FileTransferStatus::FailedDirectUnavailable { .. } => {
             ("P2P 打洞失败 · 未经服务器中转", colors::ERR_RED)
         }
+        FileTransferStatus::Cancelled { .. } => {
+            ("传输已取消 · 未经服务器中转", colors::TEXT_MUTED)
+        }
         _ => ("P2P QUIC 端到端直连 · 不消耗服务器流量", colors::TEXT_MUTED),
     };
 
     let status_body: AnyElement = match &transfer.status {
-        FileTransferStatus::Punching(stage) => div()
-            .flex()
-            .items_center()
-            .gap_2()
-            .px_2()
-            .py(px(5.0))
-            .rounded(px(4.0))
-            .bg(colors::c(colors::WARN_BG))
-            .text_xs()
-            .text_color(colors::c(0xA85B00))
-            .child(format!("🔄 {}", stage))
-            .into_any_element(),
+        FileTransferStatus::Punching(stage) => {
+            let tid_cancel = tid.clone();
+            let peer_cancel = peer_id.clone();
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .px_2()
+                        .py(px(5.0))
+                        .rounded(px(4.0))
+                        .bg(colors::c(colors::WARN_BG))
+                        .text_xs()
+                        .text_color(colors::c(0xA85B00))
+                        .child(format!("🔄 {}", stage)),
+                )
+                .when(!is_incoming, |el| {
+                    el.child(
+                        div().flex().justify_end().child(
+                            Button::new(ElementId::Name(
+                                format!("cancel-punch-{}", tid_cancel).into(),
+                            ))
+                            .secondary()
+                            .xsmall()
+                            .label("取消发送")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.cancel_file_transfer(
+                                    peer_cancel.clone(),
+                                    tid_cancel.clone(),
+                                    cx,
+                                );
+                            })),
+                        ),
+                    )
+                })
+                .into_any_element()
+        }
 
         FileTransferStatus::WaitingAccept { peer_addr } => {
             if is_incoming {
@@ -510,14 +543,39 @@ fn render_file_card(transfer: FileTransferItem, cx: &mut Context<ChatApp>) -> im
                     )
                     .into_any_element()
             } else {
+                let tid_cancel = tid.clone();
+                let peer_cancel = peer_id.clone();
                 div()
-                    .px_2()
-                    .py(px(5.0))
-                    .rounded(px(4.0))
-                    .bg(colors::c(colors::WECHAT_GREEN_SOFT))
-                    .text_xs()
-                    .text_color(colors::c(0x137A3F))
-                    .child(format!("⚡ P2P 直连成功 ({}) · 等待对方接收...", peer_addr))
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .px_2()
+                            .py(px(5.0))
+                            .rounded(px(4.0))
+                            .bg(colors::c(colors::WECHAT_GREEN_SOFT))
+                            .text_xs()
+                            .text_color(colors::c(0x137A3F))
+                            .child(format!("⚡ P2P 直连成功 ({}) · 等待对方接收...", peer_addr)),
+                    )
+                    .child(
+                        div().flex().justify_end().child(
+                            Button::new(ElementId::Name(
+                                format!("cancel-wait-{}", tid_cancel).into(),
+                            ))
+                            .secondary()
+                            .xsmall()
+                            .label("取消发送")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.cancel_file_transfer(
+                                    peer_cancel.clone(),
+                                    tid_cancel.clone(),
+                                    cx,
+                                );
+                            })),
+                        ),
+                    )
                     .into_any_element()
             }
         }
@@ -532,37 +590,62 @@ fn render_file_card(transfer: FileTransferItem, cx: &mut Context<ChatApp>) -> im
                 ((*transferred_bytes as f64 / transfer.file_size as f64) * 100.0).clamp(0.0, 100.0)
             };
             let bar_w = (244.0 * (pct / 100.0)) as f32;
+            let tid_cancel = tid.clone();
+            let peer_cancel = peer_id.clone();
             div()
                 .flex()
                 .flex_col()
-                .gap_1()
-                .child(
-                    div()
-                        .w(px(244.0))
-                        .h(px(6.0))
-                        .rounded_full()
-                        .bg(colors::c(0xE8E8E8))
-                        .child(
-                            div()
-                                .w(px(bar_w))
-                                .h_full()
-                                .rounded_full()
-                                .bg(colors::c(colors::WECHAT_GREEN)),
-                        ),
-                )
+                .gap_2()
                 .child(
                     div()
                         .flex()
-                        .justify_between()
-                        .text_size(px(11.0))
-                        .text_color(colors::c(colors::TEXT_SECONDARY))
-                        .child(format!(
-                            "{:.0}% · {}/{}",
-                            pct,
-                            format_bytes(*transferred_bytes),
-                            size_text
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .w(px(244.0))
+                                .h(px(6.0))
+                                .rounded_full()
+                                .bg(colors::c(0xE8E8E8))
+                                .child(
+                                    div()
+                                        .w(px(bar_w))
+                                        .h_full()
+                                        .rounded_full()
+                                        .bg(colors::c(colors::WECHAT_GREEN)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .justify_between()
+                                .text_size(px(11.0))
+                                .text_color(colors::c(colors::TEXT_SECONDARY))
+                                .child(format!(
+                                    "{:.0}% · {}/{}",
+                                    pct,
+                                    format_bytes(*transferred_bytes),
+                                    size_text
+                                ))
+                                .child(format_speed(*speed_bps)),
+                        ),
+                )
+                .child(
+                    div().flex().justify_end().child(
+                        Button::new(ElementId::Name(
+                            format!("cancel-xfer-{}", tid_cancel).into(),
                         ))
-                        .child(format_speed(*speed_bps)),
+                        .secondary()
+                        .xsmall()
+                        .label("取消传输")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.cancel_file_transfer(
+                                peer_cancel.clone(),
+                                tid_cancel.clone(),
+                                cx,
+                            );
+                        })),
+                    ),
                 )
                 .into_any_element()
         }
@@ -619,7 +702,25 @@ fn render_file_card(transfer: FileTransferItem, cx: &mut Context<ChatApp>) -> im
         FileTransferStatus::Rejected { reason } => div()
             .text_xs()
             .text_color(colors::c(colors::TEXT_SECONDARY))
-            .child(format!("已取消：{}", reason))
+            .child(format!("已拒绝：{}", reason))
+            .into_any_element(),
+
+        FileTransferStatus::Cancelled { reason } => div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .px_2()
+            .py(px(5.0))
+            .rounded(px(4.0))
+            .bg(colors::c(0xF3F3F3))
+            .text_xs()
+            .text_color(colors::c(colors::TEXT_SECONDARY))
+            .child(
+                Icon::new(IconName::CircleX)
+                    .size(px(13.0))
+                    .text_color(colors::c(colors::TEXT_MUTED)),
+            )
+            .child(format!("传输已取消 · {}", reason))
             .into_any_element(),
 
         FileTransferStatus::FailedDirectUnavailable { reason } => div()

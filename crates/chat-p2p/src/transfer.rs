@@ -5,9 +5,95 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use tokio::fs::File;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::watch;
 
 const CHUNK_SIZE: usize = 256 * 1024; // 256 KiB chunks over QUIC stream for high large-file throughput
 const MAX_FRAME_LEN: usize = 256 * 1024;
+
+/// Dedicated QUIC application error code signaling user-initiated transfer cancellation
+/// (used in `RESET_STREAM`, `STOP_SENDING`, and `CONNECTION_CLOSE` frames).
+pub const QUIC_CANCEL_CODE: u32 = 42;
+
+#[derive(Debug)]
+pub enum StreamTransferError {
+    /// Local user clicked Cancel during transfer.
+    LocalCancelled,
+    /// Remote peer cancelled the transfer (signaled via `QUIC_CANCEL_CODE`).
+    PeerCancelled,
+    /// Network, disk, or checksum error.
+    Failed(anyhow::Error),
+}
+
+impl From<anyhow::Error> for StreamTransferError {
+    fn from(err: anyhow::Error) -> Self {
+        if is_peer_cancel_error(&err) {
+            Self::PeerCancelled
+        } else {
+            Self::Failed(err)
+        }
+    }
+}
+
+/// Inspect an `anyhow::Error` chain to determine if the remote peer aborted the stream or
+/// connection using `QUIC_CANCEL_CODE`.
+pub fn is_peer_cancel_error(err: &anyhow::Error) -> bool {
+    let cancel = quinn::VarInt::from_u32(QUIC_CANCEL_CODE);
+    for cause in err.chain() {
+        if let Some(we) = cause.downcast_ref::<quinn::WriteError>() {
+            match we {
+                quinn::WriteError::Stopped(code) if *code == cancel => return true,
+                quinn::WriteError::ConnectionLost(quinn::ConnectionError::ApplicationClosed(
+                    close,
+                )) if close.error_code == cancel => return true,
+                _ => {}
+            }
+        }
+        if let Some(re) = cause.downcast_ref::<quinn::ReadError>() {
+            match re {
+                quinn::ReadError::Reset(code) if *code == cancel => return true,
+                quinn::ReadError::ConnectionLost(quinn::ConnectionError::ApplicationClosed(
+                    close,
+                )) if close.error_code == cancel => return true,
+                _ => {}
+            }
+        }
+        if let Some(ree) = cause.downcast_ref::<quinn::ReadExactError>() {
+            if let quinn::ReadExactError::ReadError(re) = ree {
+                match re {
+                    quinn::ReadError::Reset(code) if *code == cancel => return true,
+                    quinn::ReadError::ConnectionLost(
+                        quinn::ConnectionError::ApplicationClosed(close),
+                    ) if close.error_code == cancel => return true,
+                    _ => {}
+                }
+            }
+        }
+        if let Some(ce) = cause.downcast_ref::<quinn::ConnectionError>() {
+            if let quinn::ConnectionError::ApplicationClosed(close) = ce {
+                if close.error_code == cancel {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Wait until a cancellation watch channel transitions to `true`.
+pub async fn wait_cancelled(cancel_rx: &mut watch::Receiver<bool>) {
+    if *cancel_rx.borrow() {
+        return;
+    }
+    loop {
+        if cancel_rx.changed().await.is_err() {
+            // Sender dropped without triggering cancellation; stay pending so select doesn't misfire.
+            std::future::pending::<()>().await;
+        }
+        if *cancel_rx.borrow() {
+            return;
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -101,6 +187,9 @@ pub async fn compute_file_sha256(path: &Path) -> Result<(u64, String)> {
 /// Stream exact `file_size` bytes from disk into an accepted QUIC direct stream with live progress
 /// callbacks while computing SHA-256 on the fly in a single pass.
 ///
+/// Supports immediate cooperative cancellation via `cancel_rx` (resets the QUIC stream with
+/// `QUIC_CANCEL_CODE` so the receiver cleans up partial data right away).
+///
 /// When `send_trailer` is true (sender left `FileOffer::file_sha256` empty so large files appear
 /// in the chat timeline immediately), writes a `TransferDigestTrailer` frame immediately after the
 /// payload bytes before finishing the stream.
@@ -109,32 +198,45 @@ pub async fn stream_file_to_peer<F>(
     file_path: &Path,
     file_size: u64,
     send_trailer: bool,
+    cancel_rx: &mut watch::Receiver<bool>,
     mut on_progress: F,
-) -> Result<String>
+) -> std::result::Result<String, StreamTransferError>
 where
     F: FnMut(u64, f64),
 {
+    let cancel_code = quinn::VarInt::from_u32(QUIC_CANCEL_CODE);
+    if *cancel_rx.borrow() {
+        let _ = send.reset(cancel_code);
+        return Err(StreamTransferError::LocalCancelled);
+    }
+
     let mut file = match File::open(file_path).await {
         Ok(f) => f,
         Err(e) => {
             let _ = send.reset(1u32.into());
-            return Err(e).with_context(|| format!("open file for P2P transfer {}", file_path.display()));
+            return Err(StreamTransferError::Failed(
+                anyhow::Error::from(e)
+                    .context(format!("open file for P2P transfer {}", file_path.display())),
+            ));
         }
     };
     let current_len = match file.metadata().await {
         Ok(meta) => meta.len(),
         Err(e) => {
             let _ = send.reset(1u32.into());
-            return Err(e).with_context(|| format!("stat file for P2P transfer {}", file_path.display()));
+            return Err(StreamTransferError::Failed(
+                anyhow::Error::from(e)
+                    .context(format!("stat file for P2P transfer {}", file_path.display())),
+            ));
         }
     };
     if current_len != file_size {
         let _ = send.reset(1u32.into());
-        return Err(anyhow!(
+        return Err(StreamTransferError::Failed(anyhow!(
             "本地文件在传输前大小发生变化（原 {} 字节，现 {} 字节），请重新发送",
             file_size,
             current_len
-        ));
+        )));
     }
 
     let mut hasher = Sha256::new();
@@ -145,24 +247,42 @@ where
 
     while sent_bytes < file_size {
         let remaining = (file_size - sent_bytes).min(buf.len() as u64) as usize;
-        let n = match file.read(&mut buf[..remaining]).await {
+        let read_res = tokio::select! {
+            biased;
+            _ = wait_cancelled(cancel_rx) => {
+                let _ = send.reset(cancel_code);
+                return Err(StreamTransferError::LocalCancelled);
+            }
+            res = file.read(&mut buf[..remaining]) => res,
+        };
+        let n = match read_res {
             Ok(n) => n,
             Err(e) => {
                 let _ = send.reset(1u32.into());
-                return Err(e.into());
+                return Err(StreamTransferError::Failed(e.into()));
             }
         };
         if n == 0 {
             let _ = send.reset(1u32.into());
-            return Err(anyhow!(
+            return Err(StreamTransferError::Failed(anyhow!(
                 "本地文件在传输过程中被截断（预期 {} 字节，仅读取 {} 字节）",
                 file_size,
                 sent_bytes
-            ));
+            )));
         }
 
         hasher.update(&buf[..n]);
-        send.write_all(&buf[..n]).await?;
+        let write_res = tokio::select! {
+            biased;
+            _ = wait_cancelled(cancel_rx) => {
+                let _ = send.reset(cancel_code);
+                return Err(StreamTransferError::LocalCancelled);
+            }
+            res = send.write_all(&buf[..n]) => res,
+        };
+        if let Err(e) = write_res {
+            return Err(StreamTransferError::from(anyhow::Error::from(e)));
+        }
         sent_bytes += n as u64;
 
         if last_emit.elapsed() >= Duration::from_millis(80) || sent_bytes >= file_size {
@@ -179,22 +299,35 @@ where
 
     let actual_sha256 = hex::encode(hasher.finalize());
     if send_trailer {
-        write_json_frame(
-            send,
-            &TransferDigestTrailer {
-                file_sha256: actual_sha256.clone(),
-            },
-        )
-        .await
-        .context("write streaming SHA-256 digest trailer")?;
+        let trailer = TransferDigestTrailer {
+            file_sha256: actual_sha256.clone(),
+        };
+        let trailer_res = tokio::select! {
+            biased;
+            _ = wait_cancelled(cancel_rx) => {
+                let _ = send.reset(cancel_code);
+                return Err(StreamTransferError::LocalCancelled);
+            }
+            res = write_json_frame(send, &trailer) => res,
+        };
+        if let Err(e) = trailer_res {
+            return Err(StreamTransferError::from(
+                e.context("write streaming SHA-256 digest trailer"),
+            ));
+        }
     }
 
-    send.finish().context("finish QUIC file send stream")?;
+    send.finish()
+        .context("finish QUIC file send stream")
+        .map_err(StreamTransferError::from)?;
     Ok(actual_sha256)
 }
 
 /// Receive exact `expected_size` file bytes directly from a QUIC stream to disk, verifying SHA-256
 /// along the way.
+///
+/// Supports immediate cooperative cancellation via `cancel_rx`: stops the QUIC stream with
+/// `QUIC_CANCEL_CODE` and deletes any incomplete partial file from disk.
 ///
 /// - When `expected_sha256` is non-empty, verifies against that pre-computed digest and ensures no
 ///   unexpected trailing bytes exist on the stream.
@@ -206,20 +339,29 @@ pub async fn receive_file_from_peer<F>(
     file_name: &str,
     expected_size: u64,
     expected_sha256: &str,
+    cancel_rx: &mut watch::Receiver<bool>,
     mut on_progress: F,
-) -> Result<PathBuf>
+) -> std::result::Result<PathBuf, StreamTransferError>
 where
     F: FnMut(u64, f64),
 {
+    let cancel_code = quinn::VarInt::from_u32(QUIC_CANCEL_CODE);
+    if *cancel_rx.borrow() {
+        let _ = recv.stop(cancel_code);
+        return Err(StreamTransferError::LocalCancelled);
+    }
+
     tokio::fs::create_dir_all(downloads_dir)
         .await
-        .with_context(|| format!("create downloads dir {}", downloads_dir.display()))?;
+        .with_context(|| format!("create downloads dir {}", downloads_dir.display()))
+        .map_err(StreamTransferError::Failed)?;
 
     let safe_name = sanitize_file_name(file_name);
     let save_path = unique_dest_path(downloads_dir, &safe_name);
     let mut file = File::create(&save_path)
         .await
-        .with_context(|| format!("create destination file {}", save_path.display()))?;
+        .with_context(|| format!("create destination file {}", save_path.display()))
+        .map_err(StreamTransferError::Failed)?;
 
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; CHUNK_SIZE];
@@ -229,21 +371,41 @@ where
 
     while received_bytes < expected_size {
         let remaining = (expected_size - received_bytes).min(buf.len() as u64) as usize;
-        let chunk = match recv.read(&mut buf[..remaining]).await {
+        let read_res = tokio::select! {
+            biased;
+            _ = wait_cancelled(cancel_rx) => {
+                drop(file);
+                let _ = tokio::fs::remove_file(&save_path).await;
+                let _ = recv.stop(cancel_code);
+                return Err(StreamTransferError::LocalCancelled);
+            }
+            res = recv.read(&mut buf[..remaining]) => res,
+        };
+        let chunk = match read_res {
             Ok(c) => c,
             Err(e) => {
                 drop(file);
                 let _ = tokio::fs::remove_file(&save_path).await;
-                return Err(e.into());
+                return Err(StreamTransferError::from(anyhow::Error::from(e)));
             }
         };
         match chunk {
             Some(0) => continue,
             Some(n) => {
-                if let Err(e) = file.write_all(&buf[..n]).await {
+                let write_res = tokio::select! {
+                    biased;
+                    _ = wait_cancelled(cancel_rx) => {
+                        drop(file);
+                        let _ = tokio::fs::remove_file(&save_path).await;
+                        let _ = recv.stop(cancel_code);
+                        return Err(StreamTransferError::LocalCancelled);
+                    }
+                    res = file.write_all(&buf[..n]) => res,
+                };
+                if let Err(e) = write_res {
                     drop(file);
                     let _ = tokio::fs::remove_file(&save_path).await;
-                    return Err(e.into());
+                    return Err(StreamTransferError::Failed(e.into()));
                 }
                 hasher.update(&buf[..n]);
                 received_bytes += n as u64;
@@ -264,17 +426,23 @@ where
     if let Err(e) = file.flush().await {
         drop(file);
         let _ = tokio::fs::remove_file(&save_path).await;
-        return Err(e.into());
+        return Err(StreamTransferError::Failed(e.into()));
     }
     drop(file);
 
+    if *cancel_rx.borrow() {
+        let _ = tokio::fs::remove_file(&save_path).await;
+        let _ = recv.stop(cancel_code);
+        return Err(StreamTransferError::LocalCancelled);
+    }
+
     if received_bytes != expected_size {
         let _ = tokio::fs::remove_file(&save_path).await;
-        return Err(anyhow!(
+        return Err(StreamTransferError::Failed(anyhow!(
             "文件大小不匹配: 预期 {} 字节，实际接收 {} 字节",
             expected_size,
             received_bytes
-        ));
+        )));
     }
 
     if expected_size == 0 {
@@ -282,29 +450,54 @@ where
     }
 
     let expected_digest = if expected_sha256.is_empty() {
-        let trailer: TransferDigestTrailer = match read_json_frame(recv).await {
+        let trailer_res = tokio::select! {
+            biased;
+            _ = wait_cancelled(cancel_rx) => {
+                let _ = tokio::fs::remove_file(&save_path).await;
+                let _ = recv.stop(cancel_code);
+                return Err(StreamTransferError::LocalCancelled);
+            }
+            res = read_json_frame::<TransferDigestTrailer>(recv) => res,
+        };
+        let trailer = match trailer_res {
             Ok(t) => t,
             Err(e) => {
                 let _ = tokio::fs::remove_file(&save_path).await;
-                return Err(e.context("读取文件尾部 SHA-256 校验帧失败"));
+                return Err(StreamTransferError::from(
+                    e.context("读取文件尾部 SHA-256 校验帧失败"),
+                ));
             }
         };
         if trailer.file_sha256.is_empty() {
             let _ = tokio::fs::remove_file(&save_path).await;
-            return Err(anyhow!("发送方未提供有效的文件 SHA-256 校验值"));
+            return Err(StreamTransferError::Failed(anyhow!(
+                "发送方未提供有效的文件 SHA-256 校验值"
+            )));
         }
         trailer.file_sha256
     } else {
         let mut extra = [0u8; 1];
-        match recv.read(&mut extra).await {
+        let extra_res = tokio::select! {
+            biased;
+            _ = wait_cancelled(cancel_rx) => {
+                let _ = tokio::fs::remove_file(&save_path).await;
+                let _ = recv.stop(cancel_code);
+                return Err(StreamTransferError::LocalCancelled);
+            }
+            res = recv.read(&mut extra) => res,
+        };
+        match extra_res {
             Ok(Some(n)) if n > 0 => {
                 let _ = tokio::fs::remove_file(&save_path).await;
-                return Err(anyhow!("文件流包含多余数据，超出预期 {} 字节", expected_size));
+                return Err(StreamTransferError::Failed(anyhow!(
+                    "文件流包含多余数据，超出预期 {} 字节",
+                    expected_size
+                )));
             }
             Ok(_) => {}
             Err(e) => {
                 let _ = tokio::fs::remove_file(&save_path).await;
-                return Err(e.into());
+                return Err(StreamTransferError::from(anyhow::Error::from(e)));
             }
         }
         expected_sha256.to_string()
@@ -313,7 +506,9 @@ where
     let actual_sha256 = hex::encode(hasher.finalize());
     if actual_sha256 != expected_digest {
         let _ = tokio::fs::remove_file(&save_path).await;
-        return Err(anyhow!("文件 SHA-256 校验失败，已清理损坏文件"));
+        return Err(StreamTransferError::Failed(anyhow!(
+            "文件 SHA-256 校验失败，已清理损坏文件"
+        )));
     }
 
     Ok(save_path)
