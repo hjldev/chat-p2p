@@ -8,11 +8,13 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ClientPacket {
-    /// Register a new account (WeChat ID + nickname + password).
+    /// Register a new account (WeChat ID + nickname + password + optional invite code).
     Register {
         username: String,
         nickname: String,
         password: String,
+        #[serde(default)]
+        invite_code: String,
     },
     /// Log in with username and password.
     Login { username: String, password: String },

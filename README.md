@@ -75,6 +75,18 @@ cargo run -p chat-server
 #   UDP STUN 主/副:   0.0.0.0:9001 / 9002
 #   SQLite 数据文件:  data/chat_server.db
 #   服务端身份私钥:   data/chat_server.identity.pkcs8
+
+# 防恶意注册示例：
+# 1) 固定邀请口令 + 自定义 IP 限流（默认每 IP 每小时 3 个、每天 8 个，单连接仅允许注册 1 次）
+./chat-server --invite-code MY-SECRET-2026 --reg-limit-hour 2 --reg-limit-day 5
+
+# 2) 生成一次性邀请码（用完即失效），并仅允许凭库内一次性邀请码注册
+./chat-server --gen-invite 5 --db data/chat_server.db
+./chat-server --list-invites --db data/chat_server.db
+./chat-server --require-invite --db data/chat_server.db
+
+# 3) 成员全部注册完毕后彻底关闭新注册（老账号仍正常登录）
+./chat-server --disable-register --db data/chat_server.db
 ```
 
 ### 2. 双开两个 GPUI 客户端模拟两个好友

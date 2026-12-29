@@ -36,7 +36,9 @@ pub async fn handle_connection(
     });
 
     let mut authed_user_id: Option<String> = None;
+    let mut registered_on_conn = false;
     let mut shutdown_rx = state.shutdown_tx.subscribe();
+    let peer_ip = peer_addr.ip();
 
     loop {
         let next_pkt = tokio::select! {
@@ -60,22 +62,58 @@ pub async fn handle_connection(
                 username,
                 nickname,
                 password,
-            } => match state.db.register_user(&username, &nickname, &password) {
-                Ok(user) => {
-                    finish_login(&state, &out_tx, conn_id, &mut authed_user_id, user).await;
-                }
-                Err(e) => {
+                invite_code,
+            } => {
+                if state.policy.disable_register {
                     let _ = out_tx.send(ServerPacket::AuthError {
-                        message: e.to_string(),
+                        message: "服务器已关闭新用户注册，请联系管理员".to_string(),
                     });
+                    continue;
                 }
-            },
+                if registered_on_conn || authed_user_id.is_some() {
+                    let _ = out_tx.send(ServerPacket::AuthError {
+                        message: "当前连接已注册或已登录，禁止重复注册".to_string(),
+                    });
+                    continue;
+                }
+                if let Err(reason) = state.rate_limiter.check_register_allowed(peer_ip, &state.policy)
+                {
+                    let _ = out_tx.send(ServerPacket::AuthError { message: reason });
+                    continue;
+                }
+                match state.db.register_user_with_invite(
+                    &username,
+                    &nickname,
+                    &password,
+                    &invite_code,
+                    state.policy.static_invite_code.as_deref(),
+                    state.policy.invite_required(),
+                    state.policy.max_users,
+                ) {
+                    Ok(user) => {
+                        registered_on_conn = true;
+                        state.rate_limiter.record_register_success(peer_ip);
+                        finish_login(&state, &out_tx, conn_id, &mut authed_user_id, user).await;
+                    }
+                    Err(e) => {
+                        state.rate_limiter.record_register_failure(peer_ip);
+                        let _ = out_tx.send(ServerPacket::AuthError {
+                            message: e.to_string(),
+                        });
+                    }
+                }
+            }
             ClientPacket::Login { username, password } => {
+                if let Err(reason) = state.rate_limiter.check_login_allowed(peer_ip) {
+                    let _ = out_tx.send(ServerPacket::AuthError { message: reason });
+                    continue;
+                }
                 match state.db.authenticate_user(&username, &password) {
                     Ok(user) => {
                         finish_login(&state, &out_tx, conn_id, &mut authed_user_id, user).await;
                     }
                     Err(e) => {
+                        state.rate_limiter.record_login_failure(peer_ip);
                         let _ = out_tx.send(ServerPacket::AuthError {
                             message: e.to_string(),
                         });

@@ -171,6 +171,12 @@ pub fn render_login(
                     el.child(field_group("昵称", Input::new(&app.nickname_input)))
                 })
                 .child(field_group("密码", Input::new(&app.password_input)))
+                .when(is_register, |el| {
+                    el.child(field_group(
+                        "邀请码（若服务器要求）",
+                        Input::new(&app.invite_code_input),
+                    ))
+                })
                 // Error box
                 .when_some(app.state.auth_error.clone(), |el, err| {
                     el.child(

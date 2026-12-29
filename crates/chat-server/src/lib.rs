@@ -6,6 +6,7 @@ pub mod tcp_handler;
 use anyhow::Result;
 use chat_protocol::ServerIdentity;
 use db::Database;
+pub use state::RegisterPolicy;
 use state::AppState;
 use std::net::SocketAddr;
 use std::path::Path;
@@ -39,6 +40,15 @@ pub async fn start_server(
     stun_bind: SocketAddr,
     db_path: &Path,
 ) -> Result<RunningServer> {
+    start_server_with_policy(tcp_bind, stun_bind, db_path, RegisterPolicy::default()).await
+}
+
+pub async fn start_server_with_policy(
+    tcp_bind: SocketAddr,
+    stun_bind: SocketAddr,
+    db_path: &Path,
+    policy: RegisterPolicy,
+) -> Result<RunningServer> {
     let db = Database::open(db_path)?;
     let identity_path = db_path.with_extension("identity.pkcs8");
     let identity = ServerIdentity::load_or_generate(&identity_path)?;
@@ -65,7 +75,7 @@ pub async fn start_server(
         }
     };
 
-    let state = AppState::new(db, stun_addr.port(), stun_alt_addr.map(|a| a.port()));
+    let state = AppState::new(db, stun_addr.port(), stun_alt_addr.map(|a| a.port()), policy);
     let shutdown_tx = state.shutdown_tx.clone();
 
     let listener = TcpListener::bind(tcp_bind).await?;

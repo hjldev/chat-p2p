@@ -86,6 +86,13 @@ impl Database {
                 is_read INTEGER NOT NULL DEFAULT 0
             );
 
+            CREATE TABLE IF NOT EXISTS invite_codes (
+                code TEXT PRIMARY KEY COLLATE NOCASE,
+                created_at_ms INTEGER NOT NULL,
+                used_by_user_id TEXT,
+                used_at_ms INTEGER
+            );
+
             CREATE INDEX IF NOT EXISTS idx_messages_pair
                 ON messages(from_user_id, to_user_id, created_at_ms);
             CREATE INDEX IF NOT EXISTS idx_messages_to_unread
@@ -97,14 +104,71 @@ impl Database {
         Ok(())
     }
 
-    pub fn register_user(
+    /// Generate `count` cryptographically random one-time invite codes (e.g. `CP2P-7F3A-9C2E`)
+    /// and persist them in SQLite.
+    pub fn generate_invite_codes(&self, count: usize) -> Result<Vec<String>> {
+        const ALPHABET: &[u8] = b"23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
+        let now = Utc::now().timestamp_millis();
+        let conn = self.conn.lock().unwrap();
+        let mut codes = Vec::with_capacity(count);
+        for _ in 0..count {
+            loop {
+                let mut raw = [0u8; 8];
+                rand::fill(&mut raw);
+                let mut chars = [0u8; 8];
+                for i in 0..8 {
+                    chars[i] = ALPHABET[(raw[i] as usize) % ALPHABET.len()];
+                }
+                let code = format!(
+                    "CP2P-{}-{}",
+                    std::str::from_utf8(&chars[0..4]).unwrap(),
+                    std::str::from_utf8(&chars[4..8]).unwrap()
+                );
+                let inserted = conn.execute(
+                    "INSERT OR IGNORE INTO invite_codes (code, created_at_ms) VALUES (?1, ?2)",
+                    params![code, now],
+                )?;
+                if inserted == 1 {
+                    codes.push(code);
+                    break;
+                }
+            }
+        }
+        Ok(codes)
+    }
+
+    /// Return `(unused_codes, used_count)` for administration inspection.
+    pub fn list_invite_codes(&self) -> Result<(Vec<String>, usize)> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT code FROM invite_codes WHERE used_by_user_id IS NULL ORDER BY created_at_ms ASC",
+        )?;
+        let unused = stmt
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let used: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM invite_codes WHERE used_by_user_id IS NOT NULL",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok((unused, used.max(0) as usize))
+    }
+
+    /// Register a new user with optional static or one-time DB invite code enforcement and user cap.
+    #[allow(clippy::too_many_arguments)]
+    pub fn register_user_with_invite(
         &self,
         username: &str,
         nickname: &str,
         password: &str,
+        invite_code: &str,
+        static_invite_code: Option<&str>,
+        require_invite: bool,
+        max_users: Option<usize>,
     ) -> Result<UserProfile> {
         let username = username.trim();
         let nickname = nickname.trim();
+        let invite_code = invite_code.trim();
         if username.len() < 2 || username.len() > 32 {
             return Err(anyhow!("微信号/用户名长度需在 2~32 个字符之间"));
         }
@@ -121,6 +185,49 @@ impl Database {
             return Err(anyhow!("密码长度至少为 4 位"));
         }
 
+        let matched_static = static_invite_code
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_some_and(|expected| constant_time_eq(expected.as_bytes(), invite_code.as_bytes()));
+        let must_consume_db_invite = require_invite && !matched_static;
+        if must_consume_db_invite && invite_code.is_empty() {
+            return Err(anyhow!("服务器已开启邀请码注册，请输入有效邀请码"));
+        }
+
+        // Cheap pre-checks before running 50,000-iteration PBKDF2 so invalid requests burn ~0 CPU.
+        {
+            let conn = self.conn.lock().unwrap();
+            if let Some(limit) = max_users {
+                let total: i64 = conn.query_row("SELECT COUNT(*) FROM users", [], |r| r.get(0))?;
+                if total as usize >= limit {
+                    return Err(anyhow!("服务器注册人数已达上限（{} 人），暂不开放新注册", limit));
+                }
+            }
+            if must_consume_db_invite {
+                let valid_code: Option<String> = conn
+                    .query_row(
+                        "SELECT code FROM invite_codes WHERE code = ?1 AND used_by_user_id IS NULL",
+                        params![invite_code],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if valid_code.is_none() {
+                    return Err(anyhow!("邀请码无效或已被使用"));
+                }
+            }
+            let exists: Option<String> = conn
+                .query_row(
+                    "SELECT id FROM users WHERE username = ?1",
+                    params![username],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if exists.is_some() {
+                return Err(anyhow!("该微信号/用户名已被注册"));
+            }
+        }
+
+        // Compute salted PBKDF2 outside the DB mutex lock.
         let mut salt = [0u8; 16];
         rand::fill(&mut salt);
         let hash = hash_password(password, &salt);
@@ -129,8 +236,16 @@ impl Database {
         let avatar_color = AVATAR_COLORS[color_idx];
         let now = Utc::now().timestamp_millis();
 
+        // Atomically verify constraints, consume one-time invite code (if any), and insert user.
         let conn = self.conn.lock().unwrap();
-        let exists: Option<String> = conn
+        let tx = conn.unchecked_transaction()?;
+        if let Some(limit) = max_users {
+            let total: i64 = tx.query_row("SELECT COUNT(*) FROM users", [], |r| r.get(0))?;
+            if total as usize >= limit {
+                return Err(anyhow!("服务器注册人数已达上限（{} 人），暂不开放新注册", limit));
+            }
+        }
+        let exists: Option<String> = tx
             .query_row(
                 "SELECT id FROM users WHERE username = ?1",
                 params![username],
@@ -140,8 +255,17 @@ impl Database {
         if exists.is_some() {
             return Err(anyhow!("该微信号/用户名已被注册"));
         }
+        if must_consume_db_invite {
+            let updated = tx.execute(
+                "UPDATE invite_codes SET used_by_user_id = ?1, used_at_ms = ?2 WHERE code = ?3 AND used_by_user_id IS NULL",
+                params![id, now, invite_code],
+            )?;
+            if updated == 0 {
+                return Err(anyhow!("邀请码无效或已被使用"));
+            }
+        }
 
-        conn.execute(
+        tx.execute(
             "INSERT INTO users (id, username, nickname, password_hash, password_salt, avatar_color, created_at_ms)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![
@@ -154,6 +278,7 @@ impl Database {
                 now
             ],
         )?;
+        tx.commit()?;
 
         Ok(UserProfile {
             id,
@@ -723,4 +848,15 @@ fn verify_password(password: &str, salt: &[u8], expected: &[u8]) -> bool {
         expected,
     )
     .is_ok()
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    std::hint::black_box(diff) == 0
 }

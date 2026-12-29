@@ -37,6 +37,7 @@ pub struct ChatApp {
     pub username_input: Entity<InputState>,
     pub nickname_input: Entity<InputState>,
     pub password_input: Entity<InputState>,
+    pub invite_code_input: Entity<InputState>,
 
     // Main app inputs
     pub filter_input: Entity<InputState>,
@@ -76,6 +77,9 @@ impl ChatApp {
             InputState::new(window, cx)
                 .placeholder("请输入密码（至少 4 位）")
                 .masked(true)
+        });
+        let invite_code_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("选填：服务器开启邀请码时输入")
         });
 
         let filter_input = cx.new(|cx| InputState::new(window, cx).placeholder("搜索会话或联系人"));
@@ -124,9 +128,18 @@ impl ChatApp {
             },
         ));
 
-        // Enter in password field submits login / register.
+        // Enter in password or invite code field submits login / register.
         subscriptions.push(cx.subscribe_in(
             &password_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.submit_auth(window, cx);
+                }
+            },
+        ));
+        subscriptions.push(cx.subscribe_in(
+            &invite_code_input,
             window,
             |this, _, event: &InputEvent, window, cx| {
                 if matches!(event, InputEvent::PressEnter { .. }) {
@@ -195,6 +208,7 @@ impl ChatApp {
             username_input,
             nickname_input,
             password_input,
+            invite_code_input,
             filter_input,
             friend_search_input,
             friend_greeting_input,
@@ -322,6 +336,7 @@ impl ChatApp {
         let username = self.username_input.read(cx).value().trim().to_string();
         let nickname = self.nickname_input.read(cx).value().trim().to_string();
         let password = self.password_input.read(cx).value().to_string();
+        let invite_code = self.invite_code_input.read(cx).value().trim().to_string();
 
         if server_url.is_empty() {
             self.state.auth_error = Some("请填写服务器地址".to_string());
@@ -364,6 +379,7 @@ impl ChatApp {
                     username,
                     nickname: nick,
                     password,
+                    invite_code,
                 });
             }
         }

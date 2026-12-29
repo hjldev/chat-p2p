@@ -26,6 +26,7 @@ pub enum BackendCommand {
         username: String,
         nickname: String,
         password: String,
+        invite_code: String,
     },
     /// Manually trigger an immediate reconnect attempt when disconnected.
     ReconnectNow,
@@ -300,7 +301,7 @@ async fn run_backend(
                             }
                         }
                     }
-                    BackendCommand::Register { server_url, username, nickname, password } => {
+                    BackendCommand::Register { server_url, username, nickname, password, invite_code } => {
                         if let Some(old) = active_ws.take() {
                             old.shutdown();
                         }
@@ -322,7 +323,12 @@ async fn run_backend(
                                     password: password.clone(),
                                 });
                                 last_server_activity = tokio::time::Instant::now();
-                                let _ = ws.out_tx.send(ClientPacket::Register { username, nickname, password });
+                                let _ = ws.out_tx.send(ClientPacket::Register {
+                                    username,
+                                    nickname,
+                                    password,
+                                    invite_code,
+                                });
                                 active_ws = Some(ws);
                             }
                             Ok(Err(e)) => {
@@ -1420,6 +1426,7 @@ mod tests {
             username: "reconn_user".into(),
             nickname: "重连测试".into(),
             password: "password123".into(),
+            invite_code: String::new(),
         });
         wait_event(&mut ui_rx, Duration::from_secs(5), |e| {
             matches!(e, UiEvent::StateSynced { .. })

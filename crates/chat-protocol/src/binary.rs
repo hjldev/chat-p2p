@@ -574,11 +574,13 @@ fn encode_client_packet(w: &mut Writer, pkt: &ClientPacket) {
             username,
             nickname,
             password,
+            invite_code,
         } => {
             w.u8(1);
             w.str(username);
             w.str(nickname);
             w.str(password);
+            w.str(invite_code);
         }
         ClientPacket::Login { username, password } => {
             w.u8(2);
@@ -675,6 +677,7 @@ fn decode_client_packet(r: &mut Reader<'_>) -> Result<ClientPacket> {
             username: r.str()?,
             nickname: r.str()?,
             password: r.str()?,
+            invite_code: r.str()?,
         }),
         2 => Ok(ClientPacket::Login {
             username: r.str()?,
@@ -969,6 +972,7 @@ mod tests {
                 username: "alice".into(),
                 nickname: "小爱".into(),
                 password: "secret".into(),
+                invite_code: "CP2P-7F3A-9C2E".into(),
             },
             ClientPacket::Login {
                 username: "alice".into(),

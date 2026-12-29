@@ -56,6 +56,7 @@ async fn end_to_end_wechat_business_and_p2p_file_transfer() {
             username: "alice".into(),
             nickname: "小爱".into(),
             password: "password123".into(),
+            invite_code: String::new(),
         },
     )
     .await;
@@ -75,6 +76,7 @@ async fn end_to_end_wechat_business_and_p2p_file_transfer() {
             username: "bob".into(),
             nickname: "阿博".into(),
             password: "password123".into(),
+            invite_code: String::new(),
         },
     )
     .await;
@@ -317,5 +319,168 @@ async fn end_to_end_wechat_business_and_p2p_file_transfer() {
     .await;
 
     server.shutdown();
+    let _ = tokio::fs::remove_dir_all(&tmp).await;
+}
+
+#[tokio::test]
+async fn registration_anti_abuse_invite_codes_disable_and_rate_limits() {
+    let tmp = std::env::temp_dir().join(format!("chat_anti_abuse_{}", uuid::Uuid::new_v4()));
+    tokio::fs::create_dir_all(&tmp).await.unwrap();
+
+    // 1. `--disable-register` rejects all new account registrations cleanly.
+    let db_disabled = tmp.join("disabled.db");
+    let srv_disabled = chat_server::start_server_with_policy(
+        "127.0.0.1:0".parse().unwrap(),
+        "127.0.0.1:0".parse().unwrap(),
+        &db_disabled,
+        chat_server::RegisterPolicy {
+            disable_register: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let mut c_dis = tcp_connect(&srv_disabled.tcp_addr.to_string()).await;
+    send_pkt(
+        &mut c_dis,
+        ClientPacket::Register {
+            username: "blocked_user".into(),
+            nickname: "拒绝".into(),
+            password: "password123".into(),
+            invite_code: String::new(),
+        },
+    )
+    .await;
+    let err = recv_matching(&mut c_dis, |p| matches!(p, ServerPacket::AuthError { .. })).await;
+    match err {
+        ServerPacket::AuthError { message } => assert!(message.contains("关闭"), "got: {message}"),
+        _ => unreachable!(),
+    }
+    srv_disabled.shutdown();
+
+    // 2. Invite codes (both static & one-time DB codes) + single-conn repeat register guard + per-IP rate limit.
+    let db_inv = tmp.join("invite.db");
+    let one_time_code = {
+        let db = chat_server::db::Database::open(&db_inv).unwrap();
+        let codes = db.generate_invite_codes(1).unwrap();
+        assert_eq!(codes.len(), 1);
+        codes.into_iter().next().unwrap()
+    };
+
+    let srv = chat_server::start_server_with_policy(
+        "127.0.0.1:0".parse().unwrap(),
+        "127.0.0.1:0".parse().unwrap(),
+        &db_inv,
+        chat_server::RegisterPolicy {
+            disable_register: false,
+            static_invite_code: Some("SECRET-TEAM".to_string()),
+            require_invite_code: true,
+            reg_limit_per_hour: 2,
+            reg_limit_per_day: 5,
+            max_users: None,
+        },
+    )
+    .await
+    .unwrap();
+    let target = srv.tcp_addr.to_string();
+
+    // 2a. Missing / wrong invite code MUST be rejected.
+    let mut c1 = tcp_connect(&target).await;
+    send_pkt(
+        &mut c1,
+        ClientPacket::Register {
+            username: "bad_inv".into(),
+            nickname: "无码".into(),
+            password: "password123".into(),
+            invite_code: "WRONG-CODE".into(),
+        },
+    )
+    .await;
+    let err = recv_matching(&mut c1, |p| matches!(p, ServerPacket::AuthError { .. })).await;
+    match err {
+        ServerPacket::AuthError { message } => assert!(message.contains("邀请码"), "got: {message}"),
+        _ => unreachable!(),
+    }
+
+    // 2b. Valid one-time DB invite code succeeds!
+    send_pkt(
+        &mut c1,
+        ClientPacket::Register {
+            username: "user_one".into(),
+            nickname: "一号".into(),
+            password: "password123".into(),
+            invite_code: one_time_code.clone(),
+        },
+    )
+    .await;
+    recv_matching(&mut c1, |p| matches!(p, ServerPacket::AuthOk { .. })).await;
+
+    // 2c. Single-connection repeat Register guard MUST reject second Register on same TCP connection!
+    send_pkt(
+        &mut c1,
+        ClientPacket::Register {
+            username: "repeat_on_same_conn".into(),
+            nickname: "重复".into(),
+            password: "password123".into(),
+            invite_code: "SECRET-TEAM".into(),
+        },
+    )
+    .await;
+    let err = recv_matching(&mut c1, |p| matches!(p, ServerPacket::AuthError { .. })).await;
+    match err {
+        ServerPacket::AuthError { message } => assert!(message.contains("禁止重复注册"), "got: {message}"),
+        _ => unreachable!(),
+    }
+
+    // 2d. Reusing the already-consumed one-time invite code on a fresh connection MUST fail!
+    let mut c2 = tcp_connect(&target).await;
+    send_pkt(
+        &mut c2,
+        ClientPacket::Register {
+            username: "user_reuse".into(),
+            nickname: "复用".into(),
+            password: "password123".into(),
+            invite_code: one_time_code,
+        },
+    )
+    .await;
+    let err = recv_matching(&mut c2, |p| matches!(p, ServerPacket::AuthError { .. })).await;
+    match err {
+        ServerPacket::AuthError { message } => assert!(message.contains("邀请码"), "got: {message}"),
+        _ => unreachable!(),
+    }
+
+    // 2e. Static invite code succeeds as the 2nd registration from 127.0.0.1!
+    send_pkt(
+        &mut c2,
+        ClientPacket::Register {
+            username: "user_two".into(),
+            nickname: "二号".into(),
+            password: "password123".into(),
+            invite_code: "SECRET-TEAM".into(),
+        },
+    )
+    .await;
+    recv_matching(&mut c2, |p| matches!(p, ServerPacket::AuthOk { .. })).await;
+
+    // 2f. 3rd registration from same IP within 1 hour MUST hit IP rate limit (`reg_limit_per_hour = 2`)!
+    let mut c3 = tcp_connect(&target).await;
+    send_pkt(
+        &mut c3,
+        ClientPacket::Register {
+            username: "user_three".into(),
+            nickname: "三号".into(),
+            password: "password123".into(),
+            invite_code: "SECRET-TEAM".into(),
+        },
+    )
+    .await;
+    let err = recv_matching(&mut c3, |p| matches!(p, ServerPacket::AuthError { .. })).await;
+    match err {
+        ServerPacket::AuthError { message } => assert!(message.contains("频繁"), "got: {message}"),
+        _ => unreachable!(),
+    }
+
+    srv.shutdown();
     let _ = tokio::fs::remove_dir_all(&tmp).await;
 }
