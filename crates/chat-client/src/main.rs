@@ -14,6 +14,50 @@ use std::path::PathBuf;
 use tracing_subscriber::EnvFilter;
 use views::root::{ChatApp, LaunchConfig};
 
+gpui_kit::actions!(chat_p2p, [Quit]);
+#[cfg(target_os = "macos")]
+gpui_kit::actions!(chat_p2p, [HideWindow]);
+
+fn open_main_window(config: LaunchConfig, window_title: String, cx: &mut App) {
+    let bounds = Bounds::centered(None, size(px(1060.0), px(720.0)), cx);
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        window_min_size: Some(size(px(820.0), px(580.0))),
+        titlebar: Some(TitlebarOptions {
+            title: Some(window_title.into()),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+
+    let (window_handle, app_entity) = gpui_kit::open_window(options, cx, move |window, cx| {
+        // On macOS, clicking the top-left red close button hides the app to background
+        // (matching WeChat Desktop) so the TLS chat connection, P2P engine, and desktop
+        // notifications stay alive, and clicking the Dock icon immediately restores the window.
+        #[cfg(target_os = "macos")]
+        window.on_window_should_close(cx, |_window, cx| {
+            cx.hide();
+            false
+        });
+
+        cx.new(|cx| ChatApp::new(config.clone(), window, cx))
+    })
+    .expect("failed to open ChatP2P window");
+
+    // Clicking an OS desktop notification brings the window forward and opens that chat.
+    cx.on_system_notification_response(move |response, cx| {
+        cx.activate(true);
+        let tag = response.tag.clone();
+        let app = app_entity.clone();
+        let _ = window_handle.update(cx, |_, window, cx| {
+            window.activate_window();
+            app.update(cx, |chat_app, cx| {
+                chat_app.handle_system_notification_click(tag.as_ref(), cx);
+            });
+        });
+    });
+}
+
 struct Args {
     server: Option<String>,
     downloads: Option<PathBuf>,
@@ -100,45 +144,55 @@ fn main() {
     };
     let window_title = args.title;
 
-    gpui_kit::application()
-        .with_assets(AllAssets)
-        .run(move |cx: &mut App| {
-            gpui_kit::init(cx);
-            cx.set_app_identity("com.chatp2p.desktop", "微连 ChatP2P");
-            gpui_kit::component::Theme::set_scrollbar_mode(
-                gpui_kit::component::scroll::ScrollbarMode::Hover,
-                cx,
-            );
+    let config_for_reopen = config.clone();
+    let title_for_reopen = window_title.clone();
 
-            let bounds = Bounds::centered(None, size(px(1060.0), px(720.0)), cx);
-            let options = WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                window_min_size: Some(size(px(820.0), px(580.0))),
-                titlebar: Some(TitlebarOptions {
-                    title: Some(window_title.clone().into()),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            };
-
-            let (window_handle, app_entity) = gpui_kit::open_window(options, cx, move |window, cx| {
-                cx.new(|cx| ChatApp::new(config.clone(), window, cx))
-            })
-            .expect("failed to open ChatP2P window");
-
-            // Clicking an OS desktop notification brings the window forward and opens that chat.
-            cx.on_system_notification_response(move |response, cx| {
-                cx.activate(true);
-                let tag = response.tag.clone();
-                let app = app_entity.clone();
-                let _ = window_handle.update(cx, |_, window, cx| {
-                    window.activate_window();
-                    app.update(cx, |chat_app, cx| {
-                        chat_app.handle_system_notification_click(tag.as_ref(), cx);
-                    });
-                });
-            });
-
+    let app = gpui_kit::application().with_assets(AllAssets);
+    app.on_reopen(move |cx| {
+        if let Some(window) = cx.windows().into_iter().next() {
             cx.activate(true);
-        });
+            let _ = window.update(cx, |_, window, _| {
+                window.activate_window();
+            });
+        } else {
+            open_main_window(config_for_reopen.clone(), title_for_reopen.clone(), cx);
+            cx.activate(true);
+        }
+    });
+
+    app.run(move |cx: &mut App| {
+        gpui_kit::init(cx);
+        cx.set_app_identity("com.chatp2p.desktop", "微连 ChatP2P");
+        gpui_kit::component::Theme::set_scrollbar_mode(
+            gpui_kit::component::scroll::ScrollbarMode::Hover,
+            cx,
+        );
+
+        cx.on_action(|_: &Quit, cx| cx.quit());
+        #[cfg(target_os = "macos")]
+        {
+            cx.on_action(|_: &HideWindow, cx| cx.hide());
+            cx.bind_keys([
+                KeyBinding::new("cmd-q", Quit, None),
+                KeyBinding::new("cmd-w", HideWindow, None),
+            ]);
+            cx.set_menus(vec![Menu::new("微连 ChatP2P").items(vec![
+                MenuItem::action("隐藏窗口", HideWindow),
+                MenuItem::separator(),
+                MenuItem::action("退出微连 ChatP2P", Quit),
+            ])]);
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            cx.on_window_closed(|cx, _| {
+                if cx.windows().is_empty() {
+                    cx.quit();
+                }
+            })
+            .detach();
+        }
+
+        open_main_window(config.clone(), window_title.clone(), cx);
+        cx.activate(true);
+    });
 }

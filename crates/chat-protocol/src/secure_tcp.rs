@@ -222,10 +222,11 @@ impl ServerEndpoint {
     }
 
     fn tls_server_name(&self) -> ServerName<'static> {
-        if self.host.parse::<IpAddr>().is_err() {
-            if let Ok(name) = ServerName::try_from(self.host.clone()) {
-                return name;
-            }
+        if let Ok(ip) = self.host.parse::<IpAddr>() {
+            return ServerName::from(ip);
+        }
+        if let Ok(name) = ServerName::try_from(self.host.clone()) {
+            return name;
         }
         ServerName::try_from(DEFAULT_SNI_HOST.to_string()).expect("valid default SNI host")
     }
@@ -288,6 +289,9 @@ impl SecureTcpConnection {
             .with_custom_certificate_verifier(verifier)
             .with_no_client_auth();
         tls_cfg.alpn_protocols = vec![TLS_ALPN.to_vec()];
+        // Per RFC 6066 Section 3, omit DNS SNI when connecting by literal IP address
+        // (prevents unfiled-domain SNI TCP RSTs on domestic IDC / cloud gateways).
+        tls_cfg.enable_sni = matches!(server_name, ServerName::DnsName(_));
 
         let connector = TlsConnector::from(Arc::new(tls_cfg));
         let tls_stream = match tokio::time::timeout(
@@ -632,10 +636,12 @@ mod tests {
         assert_eq!(e1.host, "127.0.0.1");
         assert_eq!(e1.port, 9000);
         assert_eq!(e1.pinned_pubkey_sha256, None);
+        assert!(matches!(e1.tls_server_name(), ServerName::IpAddress(_)));
 
         let e2 = ServerEndpoint::parse("ws://chat.example.com:9100/ws").unwrap();
         assert_eq!(e2.host, "chat.example.com");
         assert_eq!(e2.port, 9100);
+        assert!(matches!(e2.tls_server_name(), ServerName::DnsName(_)));
 
         let e3 = ServerEndpoint::parse("tls://[::1]:9005").unwrap();
         assert_eq!(e3.host, "::1");
