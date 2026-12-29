@@ -18,6 +18,7 @@ on:
         type: choice
         options:
           - macos-15
+          - macos-26
           - macos-latest
 
 permissions:
@@ -46,6 +47,18 @@ jobs:
       version: ${{ inputs.version || '0.1.0' }}
       macos_runner: ${{ inputs.macos_runner || 'macos-15' }}
 
+  # GitHub 免费 macOS ARM64 Runner 池偶发分配超时（Internal server error）时，
+  # 自动切换到另一组 Apple Silicon Runner 池重试，避免打断整次 tag 发布。
+  build-client-macos-fallback:
+    name: Client (macOS Apple Silicon · Fallback)
+    needs:
+      - build-client-macos
+    if: failure()
+    uses: ./.github/workflows/build-client-macos.yml
+    with:
+      version: ${{ inputs.version || '0.1.0' }}
+      macos_runner: ${{ (inputs.macos_runner || 'macos-15') == 'macos-15' && 'macos-26' || 'macos-15' }}
+
   # ---------------------------------------------------------------------------
   # 2. 汇总校验并发布 GitHub Release（仅在推送 v* 标签时触发，含全平台 4 端产物）
   # ---------------------------------------------------------------------------
@@ -56,7 +69,15 @@ jobs:
       - build-client-linux
       - build-client-windows
       - build-client-macos
-    if: startsWith(github.ref, 'refs/tags/v')
+      - build-client-macos-fallback
+    if: >-
+      always() &&
+      !cancelled() &&
+      startsWith(github.ref, 'refs/tags/v') &&
+      needs.build-server-linux.result == 'success' &&
+      needs.build-client-linux.result == 'success' &&
+      needs.build-client-windows.result == 'success' &&
+      (needs.build-client-macos.result == 'success' || needs.build-client-macos-fallback.result == 'success')
     runs-on: ubuntu-latest
     steps:
       - name: Download all build artifacts
