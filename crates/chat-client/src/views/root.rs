@@ -922,10 +922,6 @@ impl ChatApp {
                         .iter()
                         .any(|f| f.user.id == friend.user.id)
                     {
-                        self.state.toast = Some((
-                            format!("已与 {} 成为好友，现在可以聊天或 P2P 传文件", friend.user.nickname),
-                            false,
-                        ));
                         self.state.friends.push(friend.clone());
                     }
                     self.state.upsert_conversation_preview(
