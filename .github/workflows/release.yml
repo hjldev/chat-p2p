@@ -6,13 +6,18 @@ on:
       - "v*"
   workflow_dispatch:
     inputs:
+      include_macos:
+        description: "是否同时打包 macOS 客户端（推送 v* 标签时默认不打包，可单独运行 Build Client (macOS) 补传）"
+        required: false
+        default: false
+        type: boolean
       version:
-        description: "手动构建版本号标识（仅用于 macOS Info.plist，不创建 Release）"
+        description: "手动构建版本号标识（仅用于 macOS Info.plist）"
         required: false
         default: "0.1.0"
         type: string
       macos_runner:
-        description: "macOS Apple Silicon Runner 池（如遇排队拥堵可切换）"
+        description: "macOS Apple Silicon Runner 池（勾选 include_macos 时生效，如遇拥堵可切换）"
         required: false
         default: "macos-15"
         type: choice
@@ -26,7 +31,10 @@ permissions:
 
 jobs:
   # ---------------------------------------------------------------------------
-  # 1. 复用各端独立工作流（Linux 服务端 + Linux / Windows / macOS 三端客户端）
+  # 1. 复用各端独立工作流
+  #    - 推送 v* 标签时默认仅构建 Linux 服务端 + Linux / Windows 客户端
+  #    - macOS 客户端默认跳过，需打包时可单独运行 build-client-macos.yml（支持 release_tag 自动补传）
+  #      或在手动触发本工作流时勾选 include_macos
   # ---------------------------------------------------------------------------
   build-server-linux:
     name: Server (Linux x86_64)
@@ -42,25 +50,30 @@ jobs:
 
   build-client-macos:
     name: Client (macOS Apple Silicon)
+    if: github.event_name == 'workflow_dispatch' && inputs.include_macos == true
     uses: ./.github/workflows/build-client-macos.yml
     with:
       version: ${{ inputs.version || '0.1.0' }}
       macos_runner: ${{ inputs.macos_runner || 'macos-15' }}
 
-  # GitHub 免费 macOS ARM64 Runner 池偶发分配超时（Internal server error）时，
-  # 自动切换到另一组 Apple Silicon Runner 池重试，避免打断整次 tag 发布。
+  # 手动勾选 include_macos 时，若首选 Apple Silicon Runner 池分配超时，自动切换另一池重试。
   build-client-macos-fallback:
     name: Client (macOS Apple Silicon · Fallback)
     needs:
       - build-client-macos
-    if: failure()
+    if: >-
+      failure() &&
+      !cancelled() &&
+      github.event_name == 'workflow_dispatch' &&
+      inputs.include_macos == true &&
+      needs.build-client-macos.result == 'failure'
     uses: ./.github/workflows/build-client-macos.yml
     with:
       version: ${{ inputs.version || '0.1.0' }}
       macos_runner: ${{ (inputs.macos_runner || 'macos-15') == 'macos-15' && 'macos-26' || 'macos-15' }}
 
   # ---------------------------------------------------------------------------
-  # 2. 汇总校验并发布 GitHub Release（仅在推送 v* 标签时触发，含全平台 4 端产物）
+  # 2. 汇总校验并发布 GitHub Release（推送 v* 标签默认发布 Linux/Windows 3 端产物）
   # ---------------------------------------------------------------------------
   release:
     name: Publish GitHub Release
@@ -77,7 +90,11 @@ jobs:
       needs.build-server-linux.result == 'success' &&
       needs.build-client-linux.result == 'success' &&
       needs.build-client-windows.result == 'success' &&
-      (needs.build-client-macos.result == 'success' || needs.build-client-macos-fallback.result == 'success')
+      (
+        (needs.build-client-macos.result == 'skipped' && needs.build-client-macos-fallback.result == 'skipped') ||
+        needs.build-client-macos.result == 'success' ||
+        needs.build-client-macos-fallback.result == 'success'
+      )
     runs-on: ubuntu-latest
     steps:
       - name: Download all build artifacts
