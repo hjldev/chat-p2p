@@ -1,48 +1,29 @@
 use chat_p2p::transfer::compute_file_sha256;
 use chat_p2p::{P2pEngine, P2pEvent};
-use chat_protocol::{ClientPacket, NatType, P2pPurpose, ServerPacket};
-use futures_util::{SinkExt, StreamExt};
+use chat_protocol::{ClientPacket, NatType, P2pPurpose, SecureTcpConnection, ServerPacket};
 use std::time::Duration;
-use tokio_tungstenite::tungstenite::Message;
 
-async fn ws_connect(
-    url: &str,
-) -> tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>> {
-    let (stream, _) = tokio_tungstenite::connect_async(url)
+async fn tcp_connect(endpoint: &str) -> SecureTcpConnection {
+    SecureTcpConnection::connect_client(endpoint)
         .await
-        .expect("connect websocket");
-    stream
+        .expect("connect encrypted TCP server")
 }
 
-async fn send_pkt(
-    ws: &mut tokio_tungstenite::WebSocketStream<
-        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
-    >,
-    pkt: ClientPacket,
-) {
-    let text = serde_json::to_string(&pkt).unwrap();
-    ws.send(Message::Text(text.into())).await.unwrap();
+async fn send_pkt(conn: &mut SecureTcpConnection, pkt: ClientPacket) {
+    conn.writer.send_packet(&pkt).await.unwrap();
 }
 
-async fn recv_matching<F>(
-    ws: &mut tokio_tungstenite::WebSocketStream<
-        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
-    >,
-    mut pred: F,
-) -> ServerPacket
+async fn recv_matching<F>(conn: &mut SecureTcpConnection, mut pred: F) -> ServerPacket
 where
     F: FnMut(&ServerPacket) -> bool,
 {
     tokio::time::timeout(Duration::from_secs(5), async {
-        while let Some(Ok(msg)) = ws.next().await {
-            if let Message::Text(t) = msg {
-                let pkt: ServerPacket = serde_json::from_str(&t).unwrap();
-                if pred(&pkt) {
-                    return pkt;
-                }
+        while let Some(pkt) = conn.reader.recv_packet::<ServerPacket>().await.unwrap() {
+            if pred(&pkt) {
+                return pkt;
             }
         }
-        panic!("websocket closed before matching packet arrived");
+        panic!("encrypted TCP connection closed before matching packet arrived");
     })
     .await
     .expect("timed out waiting for expected server packet")
@@ -62,12 +43,12 @@ async fn end_to_end_wechat_business_and_p2p_file_transfer() {
     .await
     .expect("start server");
 
-    let ws_url = format!("ws://{}/ws", server.ws_addr);
+    let tcp_target = format!("{}#{}", server.tcp_addr, server.server_fingerprint_sha256);
     let stun_addr = server.stun_addr;
 
-    // 1. Register Alice & Bob over WebSocket.
-    let mut ws_a = ws_connect(&ws_url).await;
-    let mut ws_b = ws_connect(&ws_url).await;
+    // 1. Register Alice & Bob over encrypted binary TCP (with server Ed25519 fingerprint pin).
+    let mut ws_a = tcp_connect(&tcp_target).await;
+    let mut ws_b = tcp_connect(&tcp_target).await;
 
     send_pkt(
         &mut ws_a,

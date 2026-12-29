@@ -47,7 +47,7 @@ impl ChatApp {
         let server_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .default_value(config.server_url.clone())
-                .placeholder("例如 ws://127.0.0.1:9000/ws")
+                .placeholder("例如 127.0.0.1:9000（加密二进制 TCP）")
         });
         let username_input = cx.new(|cx| {
             let mut s = InputState::new(window, cx).placeholder("请输入微信号 / 用户名（英文或数字）");

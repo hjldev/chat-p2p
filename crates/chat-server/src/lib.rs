@@ -1,14 +1,11 @@
 pub mod db;
 pub mod state;
 pub mod stun_server;
-pub mod ws_handler;
+pub mod tcp_handler;
 
 use anyhow::Result;
-use axum::extract::State;
-use axum::routing::get;
-use axum::{Json, Router};
+use chat_protocol::ServerIdentity;
 use db::Database;
-use serde_json::json;
 use state::AppState;
 use std::net::SocketAddr;
 use std::path::Path;
@@ -16,10 +13,11 @@ use stun_server::spawn_stun_server;
 use tokio::net::TcpListener;
 
 pub struct RunningServer {
-    pub ws_addr: SocketAddr,
+    pub tcp_addr: SocketAddr,
     pub stun_addr: SocketAddr,
     pub stun_alt_addr: Option<SocketAddr>,
-    pub http_task: tokio::task::JoinHandle<()>,
+    pub server_fingerprint_sha256: String,
+    pub tcp_task: tokio::task::JoinHandle<()>,
     pub stun_task: tokio::task::JoinHandle<()>,
     pub stun_alt_task: Option<tokio::task::JoinHandle<()>>,
     shutdown_tx: tokio::sync::broadcast::Sender<()>,
@@ -28,7 +26,7 @@ pub struct RunningServer {
 impl RunningServer {
     pub fn shutdown(self) {
         let _ = self.shutdown_tx.send(());
-        self.http_task.abort();
+        self.tcp_task.abort();
         self.stun_task.abort();
         if let Some(t) = self.stun_alt_task {
             t.abort();
@@ -37,11 +35,15 @@ impl RunningServer {
 }
 
 pub async fn start_server(
-    http_bind: SocketAddr,
+    tcp_bind: SocketAddr,
     stun_bind: SocketAddr,
     db_path: &Path,
 ) -> Result<RunningServer> {
     let db = Database::open(db_path)?;
+    let identity_path = db_path.with_extension("identity.pkcs8");
+    let identity = ServerIdentity::load_or_generate(&identity_path)?;
+    let server_fingerprint_sha256 = identity.fingerprint_sha256().to_string();
+
     let (stun_addr, stun_task) = spawn_stun_server(stun_bind).await?;
 
     // Also open an optional secondary UDP STUN port (stun_port + 1, or ephemeral if 0)
@@ -66,38 +68,46 @@ pub async fn start_server(
     let state = AppState::new(db, stun_addr.port(), stun_alt_addr.map(|a| a.port()));
     let shutdown_tx = state.shutdown_tx.clone();
 
-    let app = Router::new()
-        .route("/health", get(health))
-        .route("/ws", get(ws_handler::ws_upgrade))
-        .with_state(state);
+    let listener = TcpListener::bind(tcp_bind).await?;
+    let tcp_addr = listener.local_addr()?;
+    tracing::info!(
+        "Encrypted binary TCP server listening on {} (Ed25519 SHA-256: {})",
+        tcp_addr,
+        server_fingerprint_sha256
+    );
 
-    let listener = TcpListener::bind(http_bind).await?;
-    let ws_addr = listener.local_addr()?;
-    tracing::info!("Chat WebSocket/HTTP server listening on ws://{}/ws", ws_addr);
-
-    let http_task = tokio::spawn(async move {
-        if let Err(e) = axum::serve(listener, app).await {
-            tracing::error!("HTTP server exited with error: {}", e);
+    let tcp_task = tokio::spawn(async move {
+        let mut shutdown_rx = state.shutdown_tx.subscribe();
+        loop {
+            tokio::select! {
+                _ = shutdown_rx.recv() => break,
+                res = listener.accept() => {
+                    match res {
+                        Ok((stream, peer_addr)) => {
+                            let st = state.clone();
+                            let id = identity.clone();
+                            tokio::spawn(async move {
+                                tcp_handler::handle_connection(stream, peer_addr, st, id).await;
+                            });
+                        }
+                        Err(e) => {
+                            tracing::warn!("TCP accept error: {}", e);
+                            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                        }
+                    }
+                }
+            }
         }
     });
 
     Ok(RunningServer {
-        ws_addr,
+        tcp_addr,
         stun_addr,
         stun_alt_addr,
-        http_task,
+        server_fingerprint_sha256,
+        tcp_task,
         stun_task,
         stun_alt_task,
         shutdown_tx,
     })
-}
-
-async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
-    let online_count = state.online_user_ids().await.len();
-    Json(json!({
-        "status": "ok",
-        "stun_port": state.stun_port,
-        "stun_alt_port": state.stun_alt_port,
-        "online_users": online_count
-    }))
 }

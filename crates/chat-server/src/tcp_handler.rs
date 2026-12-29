@@ -1,61 +1,54 @@
 use crate::state::AppState;
-use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::State;
-use axum::response::IntoResponse;
-use chat_protocol::{ClientPacket, ServerPacket};
-use futures_util::{SinkExt, StreamExt};
+use chat_protocol::{ClientPacket, SecureTcpConnection, ServerIdentity, ServerPacket};
+use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
+use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 
 static NEXT_CONN_ID: AtomicU64 = AtomicU64::new(1);
 
-pub async fn ws_upgrade(
-    ws: WebSocketUpgrade,
-    State(state): State<AppState>,
-) -> impl IntoResponse {
-    ws.on_upgrade(move |socket| handle_socket(socket, state))
-}
+pub async fn handle_connection(
+    stream: TcpStream,
+    peer_addr: SocketAddr,
+    state: AppState,
+    identity: ServerIdentity,
+) {
+    let conn = match SecureTcpConnection::accept_server(stream, &identity).await {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::debug!("encrypted TCP handshake from {} failed: {}", peer_addr, e);
+            return;
+        }
+    };
 
-async fn handle_socket(socket: WebSocket, state: AppState) {
     let conn_id = NEXT_CONN_ID.fetch_add(1, Ordering::Relaxed);
-    let (mut ws_tx, mut ws_rx) = socket.split();
+    let mut reader = conn.reader;
+    let mut writer = conn.writer;
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<ServerPacket>();
 
-    let writer = tokio::spawn(async move {
+    let writer_task = tokio::spawn(async move {
         while let Some(pkt) = out_rx.recv().await {
-            if let Ok(text) = serde_json::to_string(&pkt) {
-                if ws_tx.send(Message::Text(text.into())).await.is_err() {
-                    break;
-                }
+            if writer.send_packet(&pkt).await.is_err() {
+                break;
             }
         }
+        writer.shutdown().await;
     });
 
     let mut authed_user_id: Option<String> = None;
     let mut shutdown_rx = state.shutdown_tx.subscribe();
 
     loop {
-        let next_msg = tokio::select! {
+        let next_pkt = tokio::select! {
             _ = shutdown_rx.recv() => break,
-            item = ws_rx.next() => item,
+            res = reader.recv_packet::<ClientPacket>() => res,
         };
-        let Some(Ok(msg)) = next_msg else {
-            break;
-        };
-        let text = match msg {
-            Message::Text(t) => t.to_string(),
-            Message::Close(_) => break,
-            Message::Ping(_) | Message::Pong(_) => continue,
-            Message::Binary(_) => continue,
-        };
-
-        let pkt: ClientPacket = match serde_json::from_str(&text) {
-            Ok(p) => p,
+        let pkt = match next_pkt {
+            Ok(Some(p)) => p,
+            Ok(None) => break,
             Err(e) => {
-                let _ = out_tx.send(ServerPacket::Error {
-                    message: format!("协议解析错误: {e}"),
-                });
-                continue;
+                tracing::debug!("client {} disconnected/error: {}", peer_addr, e);
+                break;
             }
         };
 
@@ -106,7 +99,7 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
             state.broadcast_presence(&uid, false).await;
         }
     }
-    writer.abort();
+    writer_task.abort();
 }
 
 async fn finish_login(

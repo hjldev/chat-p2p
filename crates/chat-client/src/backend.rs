@@ -2,17 +2,15 @@ use crate::app_state::{FileTransferItem, FileTransferStatus, PeerP2pStatus, Tran
 use chat_p2p::{P2pEngine, P2pEvent};
 use chat_protocol::{
     ChatMessage, ClientPacket, ConversationSummary, FriendInfo, FriendRequestItem, NatType,
-    P2pPurpose, ServerPacket, UserProfile,
+    P2pPurpose, SecureTcpConnection, ServerEndpoint, ServerPacket, UserProfile,
 };
 use futures::channel::mpsc as futures_mpsc;
-use futures_util::{SinkExt, StreamExt};
 use std::collections::{HashMap, HashSet};
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{Mutex, mpsc as tokio_mpsc};
-use tokio_tungstenite::tungstenite::Message;
 use uuid::Uuid;
 
 /// Commands sent from the GPUI UI thread to the background Tokio networking engine.
@@ -270,7 +268,7 @@ async fn run_backend(
                         ws_gen += 1;
                         match tokio::time::timeout(
                             Duration::from_secs(5),
-                            connect_ws(&server_url, ws_gen, ws_in_tx.clone()),
+                            connect_secure_tcp(&server_url, ws_gen, ws_in_tx.clone()),
                         )
                         .await
                         {
@@ -309,7 +307,7 @@ async fn run_backend(
                         ws_gen += 1;
                         match tokio::time::timeout(
                             Duration::from_secs(5),
-                            connect_ws(&server_url, ws_gen, ws_in_tx.clone()),
+                            connect_secure_tcp(&server_url, ws_gen, ws_in_tx.clone()),
                         )
                         .await
                         {
@@ -602,7 +600,7 @@ async fn run_backend(
                             reconnect_deadline =
                                 Some(tokio::time::Instant::now() + Duration::from_secs(delay_secs));
                             tracing::warn!(
-                                "WebSocket 断开 ({})，将在 {}s 后进行第 {} 次自动重连",
+                                "加密 TCP 连接断开 ({})，将在 {}s 后进行第 {} 次自动重连",
                                 reason,
                                 delay_secs,
                                 reconnect_attempt
@@ -672,7 +670,7 @@ async fn run_backend(
                 );
                 match tokio::time::timeout(
                     Duration::from_secs(5),
-                    connect_ws(&creds.server_url, ws_gen, ws_in_tx.clone()),
+                    connect_secure_tcp(&creds.server_url, ws_gen, ws_in_tx.clone()),
                 )
                 .await
                 {
@@ -1213,39 +1211,37 @@ enum WsIncoming {
     Closed { conn_gen: u64, reason: String },
 }
 
-async fn connect_ws(
-    url: &str,
+async fn connect_secure_tcp(
+    endpoint: &str,
     conn_gen: u64,
     in_tx: tokio_mpsc::UnboundedSender<WsIncoming>,
 ) -> anyhow::Result<ActiveWs> {
-    let (stream, _) = tokio_tungstenite::connect_async(url).await?;
-    let (mut sink, mut source) = stream.split();
+    let conn = SecureTcpConnection::connect_client(endpoint).await?;
+    let mut reader = conn.reader;
+    let mut writer = conn.writer;
     let (out_tx, mut out_rx) = tokio_mpsc::unbounded_channel::<ClientPacket>();
 
     let in_tx_writer = in_tx.clone();
     let writer_task = tokio::spawn(async move {
         while let Some(pkt) = out_rx.recv().await {
-            if let Ok(json) = serde_json::to_string(&pkt) {
-                if let Err(e) = sink.send(Message::Text(json.into())).await {
-                    let _ = in_tx_writer.send(WsIncoming::Closed {
-                        conn_gen,
-                        reason: format!("发送消息失败，连接已中断: {e}"),
-                    });
-                    break;
-                }
+            if let Err(e) = writer.send_packet(&pkt).await {
+                let _ = in_tx_writer.send(WsIncoming::Closed {
+                    conn_gen,
+                    reason: format!("发送消息失败，连接已中断: {e}"),
+                });
+                break;
             }
         }
+        writer.shutdown().await;
     });
 
     let reader_task = tokio::spawn(async move {
-        while let Some(item) = source.next().await {
-            match item {
-                Ok(Message::Text(text)) => {
-                    if let Ok(pkt) = serde_json::from_str::<ServerPacket>(&text) {
-                        let _ = in_tx.send(WsIncoming::Packet { conn_gen, pkt });
-                    }
+        loop {
+            match reader.recv_packet::<ServerPacket>().await {
+                Ok(Some(pkt)) => {
+                    let _ = in_tx.send(WsIncoming::Packet { conn_gen, pkt });
                 }
-                Ok(Message::Close(_)) => break,
+                Ok(None) => break,
                 Err(e) => {
                     let _ = in_tx.send(WsIncoming::Closed {
                         conn_gen,
@@ -1253,7 +1249,6 @@ async fn connect_ws(
                     });
                     return;
                 }
-                _ => {}
             }
         }
         let _ = in_tx.send(WsIncoming::Closed {
@@ -1292,18 +1287,10 @@ fn send_ws_or_warn(
     }
 }
 
-fn extract_host(ws_url: &str) -> String {
-    let trimmed = ws_url
-        .trim()
-        .strip_prefix("ws://")
-        .or_else(|| ws_url.trim().strip_prefix("wss://"))
-        .unwrap_or(ws_url.trim());
-    let authority = trimmed.split('/').next().unwrap_or("127.0.0.1");
-    if let Some((host, _port)) = authority.rsplit_once(':') {
-        host.trim_matches(|c| c == '[' || c == ']').to_string()
-    } else {
-        authority.to_string()
-    }
+fn extract_host(server_addr: &str) -> String {
+    ServerEndpoint::parse(server_addr)
+        .map(|ep| ep.host)
+        .unwrap_or_else(|_| "127.0.0.1".to_string())
 }
 
 fn resolve_stun_addr(host: &str, port: u16) -> Option<SocketAddr> {
@@ -1313,6 +1300,7 @@ fn resolve_stun_addr(host: &str, port: u16) -> Option<SocketAddr> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures_util::StreamExt;
 
     async fn wait_event<F>(
         rx: &mut futures_mpsc::UnboundedReceiver<UiEvent>,
@@ -1349,15 +1337,16 @@ mod tests {
         )
         .await
         .expect("start server1");
-        let ws_addr = server1.ws_addr;
+        let tcp_addr = server1.tcp_addr;
         let stun_addr = server1.stun_addr;
-        let ws_url = format!("ws://{ws_addr}/ws");
+        // Also pin the server Ed25519 fingerprint to verify identity persists across restarts!
+        let server_target = format!("{}#{}", tcp_addr, server1.server_fingerprint_sha256);
 
         let (backend, mut ui_rx) = BackendHandle::spawn(dl_dir);
 
-        // 2. Register & log in through the real client BackendHandle.
+        // 2. Register & log in through the real client BackendHandle over encrypted binary TCP.
         backend.send(BackendCommand::Register {
-            server_url: ws_url.clone(),
+            server_url: server_target.clone(),
             username: "reconn_user".into(),
             nickname: "重连测试".into(),
             password: "password123".into(),
@@ -1375,9 +1364,9 @@ mod tests {
         })
         .await;
 
-        // 4. Restart a fresh server on the SAME address & SQLite database.
+        // 4. Restart a fresh server on the SAME address & SQLite database (and persisted identity key).
         tokio::time::sleep(Duration::from_millis(200)).await;
-        let server2 = chat_server::start_server(ws_addr, stun_addr, &db_path)
+        let server2 = chat_server::start_server(tcp_addr, stun_addr, &db_path)
             .await
             .expect("restart server2 on same port");
 

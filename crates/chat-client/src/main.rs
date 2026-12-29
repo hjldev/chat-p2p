@@ -19,7 +19,7 @@ struct Args {
 }
 
 fn parse_args() -> Args {
-    let mut server = "ws://127.0.0.1:9000/ws".to_string();
+    let mut server = "127.0.0.1:9000".to_string();
     let mut downloads = None;
     let mut title = "微连 ChatP2P".to_string();
     let mut user = None;
@@ -49,7 +49,7 @@ fn parse_args() -> Args {
             }
             "-h" | "--help" => {
                 println!(
-                    "chat-client\n  --server <URL>       WebSocket server URL (default: ws://127.0.0.1:9000/ws)\n  --downloads <DIR>    P2P received files directory\n  --title <TITLE>      Window title\n  --user <USERNAME>    Prefill username"
+                    "chat-client\n  --server <HOST:PORT> Encrypted TCP server addr (default: 127.0.0.1:9000)\n  --downloads <DIR>    P2P received files directory\n  --title <TITLE>      Window title\n  --user <USERNAME>    Prefill username"
                 );
                 std::process::exit(0);
             }

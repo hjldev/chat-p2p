@@ -33,7 +33,7 @@ fn parse_args() -> Result<Args> {
             }
             "-h" | "--help" => {
                 println!(
-                    "chat-server\n  --addr <IP:PORT>       WebSocket/HTTP listen addr (default: 0.0.0.0:9000)\n  --stun-addr <IP:PORT>  UDP STUN listen addr (default: 0.0.0.0:9001)\n  --db <PATH>            SQLite db path (default: data/chat_server.db)"
+                    "chat-server\n  --addr <IP:PORT>       Encrypted TCP listen addr (default: 0.0.0.0:9000)\n  --stun-addr <IP:PORT>  UDP STUN listen addr (default: 0.0.0.0:9001)\n  --db <PATH>            SQLite db path (default: data/chat_server.db)"
                 );
                 std::process::exit(0);
             }
@@ -61,8 +61,9 @@ async fn main() -> Result<()> {
     let server = chat_server::start_server(args.addr, args.stun_addr, &args.db).await?;
 
     tracing::info!(
-        "服务器启动成功！普通聊天 WebSocket: ws://{}/ws | P2P STUN UDP: {} (辅端口: {:?})",
-        server.ws_addr,
+        "服务器启动成功！加密二进制 TCP: {} (公钥指纹: {}) | P2P STUN UDP: {} (辅端口: {:?})",
+        server.tcp_addr,
+        server.server_fingerprint_sha256,
         server.stun_addr,
         server.stun_alt_addr
     );

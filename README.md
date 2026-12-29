@@ -1,7 +1,7 @@
 # 微连 ChatP2P — Rust + GPUI 仿微信混合架构聊天与 P2P 打洞传文件应用
 
 一个纯 Rust 实现的仿微信桌面聊天应用：
-- **普通文字聊天 & 好友业务** 走中心服务器（WebSocket + SQLite 持久化 + 离线消息）；
+- **普通文字聊天 & 好友业务** 走中心服务器（**自研 1-RTT 加密二进制 TCP**：X25519 + Ed25519 + ChaCha20-Poly1305 + 紧凑二进制编码/按需压缩 + SQLite 持久化 + 离线消息）；
 - **文件等高流量资源传输** 自动执行 **STUN 外网地址探测 + UDP 同时打洞 + QUIC (TLS 1.3) 端到端直连**，**零文件字节经过服务器**；
 - **严格降级策略**：双方可互相直连时允许高速 P2P 传文件；若处于对称型 NAT / 防火墙阻断或对方离线导致无法直连，则拒绝通过服务器中转文件，仅保留服务器普通聊天消息功能。
 
@@ -12,13 +12,13 @@
 ```text
                     +------------------------------------------+
                     |              chat-server                 |
-                    |  - HTTP/WS (:9000): 注册/登录/好友/文字聊天 |
+                    |  - 加密 TCP (:9000): 注册/登录/好友/文字聊天 |
                     |  - SQLite: 账号/好友关系/离线与历史消息     |
                     |  - P2P 信令转发 (仅交换候选地址与证书指纹)   |
-                    |  - UDP STUN (:9001): 返回外网映射 IP:Port  |
+                    |  - UDP STUN (:9001/9002): 外网映射与NAT探测 |
                     +------------+----------------+------------+
                                  |                |
-              WebSocket 文字/信令 |                | WebSocket 文字/信令
+             加密二进制TCP/信令   |                | 加密二进制TCP/信令
               + UDP STUN 探测     |                | + UDP STUN 探测
                                  v                v
           +-------------------------+          +-------------------------+
@@ -35,9 +35,9 @@
 
 | Crate | 职责 |
 |---|---|
-| `crates/chat-protocol` | 共享领域模型、WebSocket JSON 协议 (`ClientPacket` / `ServerPacket`)、UDP 控制帧编解码 (`StunRequest`/`StunResponse`/`PunchPing`/`PunchPong`) |
-| `crates/chat-p2p` | 核心 P2P 引擎：`MuxUdpSocket`（单 UDP 端口复用 STUN/打洞与 QUIC）、自签名 Ed25519 X.509 证书与指纹校验器、STUN 候选地址收集、UDP 同时打洞状态机、QUIC 分块文件传输与 SHA-256 校验 |
-| `crates/chat-server` | Axum WebSocket 聊天与好友服务器、SQLite 数据持久化、在线状态广播、P2P 信令协调、UDP STUN 反射服务 |
+| `crates/chat-protocol` | 共享领域模型、紧凑二进制协议 (`binary`)、1-RTT 加密 TCP 通道 (`secure_tcp`: X25519 + Ed25519 + ChaCha20-Poly1305 + 按需 Deflate 压缩)、UDP STUN/打洞控制帧编解码 |
+| `crates/chat-p2p` | 核心 P2P 引擎：`MuxUdpSocket`（单 UDP 端口复用 STUN/打洞与 QUIC）、自签名 Ed25519 X.509 证书与指纹校验器、STUN 候选地址收集、三阶段渐进式 UDP 打洞状态机、QUIC 流式文件传输与单遍 SHA-256 校验 |
+| `crates/chat-server` | 原生加密二进制 TCP 聊天与好友服务器、持久化 Ed25519 服务端身份密钥、SQLite 数据持久化、在线状态广播、P2P 信令协调、双端口 UDP STUN 反射服务 |
 | `crates/chat-client` | 基于 GPUI (`gpui-kit`) 的仿微信三栏桌面客户端（登录/注册、深灰侧栏、会话/通讯录列表、微信绿/白消息气泡、文件传输卡片与实时进度、原生文件选择器、模拟 NAT 阻断测试开关） |
 
 ---
@@ -52,8 +52,9 @@
    - 发送带验证附言的好友申请；
    - 「新的朋友」红点提醒，支持「接受 / 拒绝」；
    - 成为好友后自动创建会话并发送欢迎提示。
-3. **普通文字聊天（走服务器）**
-   - WebSocket 实时收发、未读红点提醒、SQLite 离线存储与历史记录加载；
+3. **普通文字聊天（走加密二进制 TCP 服务器）**
+   - 1-RTT 密钥协商 + ChaCha20-Poly1305 加密实时收发、未读红点提醒、SQLite 离线存储与历史记录加载；
+   - 客户端连接地址默认 `127.0.0.1:9000`（可选 `host:port#<64位公钥指纹>` 锁定服务器身份，也向下兼容识别 `ws://.../ws` 输入格式）；
    - 支持中文输入法（IME）、`Enter` 发送、`Shift + Enter` 换行。
 4. **自动 P2P 打洞传文件（不经过服务器）**
    - 点击聊天工具栏「发送文件 (自动P2P打洞)」选择本地文件，自动通过服务器交换 STUN 外网候选地址、局域网地址及临时 Ed25519 TLS 证书指纹；
@@ -70,9 +71,10 @@
 ```bash
 cargo run -p chat-server
 # 默认监听：
-#   WebSocket / HTTP: ws://0.0.0.0:9000/ws
-#   UDP STUN:         0.0.0.0:9001
-#   SQLite 数据文件:   data/chat_server.db
+#   加密二进制 TCP:   0.0.0.0:9000
+#   UDP STUN 主/副:   0.0.0.0:9001 / 9002
+#   SQLite 数据文件:  data/chat_server.db
+#   服务端身份私钥:   data/chat_server.identity.pkcs8
 ```
 
 ### 2. 双开两个 GPUI 客户端模拟两个好友
@@ -108,7 +110,7 @@ cargo test --workspace -- --nocapture
 - UDP STUN / 打洞控制帧二进制编解码（确保永不与 QUIC 报文首字节 `0x40` 固定位冲突）；
 - 纯 Rust 自签名 Ed25519 X.509 证书与 QUIC TLS 1.3 指纹固定校验（正确指纹通过、伪造指纹拒绝）；
 - 双节点 `P2pEngine` 同时 UDP 打洞 + 512 KB QUIC 直连文件传输 + SHA-256 完整性校验 + 模拟 NAT 阻断拒绝；
-- 端到端全链路测试：真实 `chat-server`（SQLite + WebSocket + UDP STUN）+ 好友添加 + 普通聊天 + P2P 打洞直连传文件 + 阻断后仅文字消息可用。
+- 端到端全链路测试：真实 `chat-server`（SQLite + 加密二进制 TCP + UDP STUN）+ 好友添加 + 普通聊天 + P2P 打洞直连传文件 + 阻断后仅文字消息可用。
 
 ---
 

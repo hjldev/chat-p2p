@@ -13,7 +13,7 @@ pub struct AppState {
     pub stun_alt_port: Option<u16>,
     /// Online users keyed by `user_id` -> `(conn_id, tx)` so re-logins replace stale handles cleanly.
     online: Arc<RwLock<HashMap<String, (u64, ClientTx)>>>,
-    /// Broadcast signal fired on server shutdown to promptly close active WebSocket streams.
+    /// Broadcast signal fired on server shutdown to promptly close active encrypted TCP streams.
     pub shutdown_tx: broadcast::Sender<()>,
 }
 

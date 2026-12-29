@@ -76,7 +76,7 @@ pub fn render_login(
                             div()
                                 .text_xs()
                                 .text_color(colors::c(colors::TEXT_SECONDARY))
-                                .child("普通消息走服务器 · 大文件自动 P2P 打洞直连"),
+                                .child("普通消息走加密 TCP 服务器 · 大文件自动 P2P 打洞直连"),
                         ),
                 )
                 // Mode switch tabs (登录 / 注册)
