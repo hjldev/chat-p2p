@@ -25,6 +25,7 @@ pub fn render_login(
 ) -> impl IntoElement {
     let is_register = app.state.auth_mode == AuthMode::Register;
     let busy = app.state.auth_busy;
+    let recent_servers = app.state.recent_servers.clone();
 
     let wechat_btn_style = ButtonCustomVariant::new(cx)
         .color(colors::c(colors::WECHAT_GREEN).into())
@@ -110,7 +111,61 @@ pub fn render_login(
                         )),
                 )
                 // Form fields
-                .child(field_group("服务器地址", Input::new(&app.server_input)))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(field_group(
+                            "服务器地址（自动保存）",
+                            Input::new(&app.server_input).cleanable(true),
+                        ))
+                        .when(recent_servers.len() > 1, |el| {
+                            el.child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap_1()
+                                    .pt(px(2.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(10.0))
+                                            .text_color(colors::c(colors::TEXT_MUTED))
+                                            .child("常用："),
+                                    )
+                                    .children(recent_servers.into_iter().take(4).enumerate().map(
+                                        |(idx, addr)| {
+                                            let pick = addr.clone();
+                                            div()
+                                                .id(ElementId::Name(
+                                                    format!("login-srv-{idx}").into(),
+                                                ))
+                                                .cursor_pointer()
+                                                .px(px(6.0))
+                                                .py(px(2.0))
+                                                .rounded(px(4.0))
+                                                .bg(colors::c(0xF2F3F5))
+                                                .hover(|s| {
+                                                    s.bg(colors::c(colors::WECHAT_GREEN_SOFT))
+                                                        .text_color(colors::c(0x137A3F))
+                                                })
+                                                .text_size(px(10.0))
+                                                .text_color(colors::c(colors::TEXT_SECONDARY))
+                                                .on_click(cx.listener(move |this, _, window, cx| {
+                                                    this.select_login_recent_server(
+                                                        pick.clone(),
+                                                        window,
+                                                        cx,
+                                                    );
+                                                }))
+                                                .child(addr)
+                                        },
+                                    )),
+                            )
+                        }),
+                )
                 .child(field_group("微信号 / 用户名", Input::new(&app.username_input)))
                 .when(is_register, |el| {
                     el.child(field_group("昵称", Input::new(&app.nickname_input)))

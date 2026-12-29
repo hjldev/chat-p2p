@@ -29,6 +29,10 @@ pub enum BackendCommand {
     },
     /// Manually trigger an immediate reconnect attempt when disconnected.
     ReconnectNow,
+    /// Dynamically switch the active server address while running (auto re-authenticates if logged in).
+    SwitchServer {
+        server_url: String,
+    },
     Disconnect,
     SearchUsers {
         query: String,
@@ -338,6 +342,72 @@ async fn run_backend(
                     BackendCommand::ReconnectNow => {
                         if active_ws.is_none() && saved_session.is_some() {
                             reconnect_deadline = Some(tokio::time::Instant::now());
+                        }
+                    }
+                    BackendCommand::SwitchServer { server_url } => {
+                        if let Some(old) = active_ws.take() {
+                            old.shutdown();
+                        }
+                        reconnect_deadline = None;
+                        reconnect_attempt = 0;
+                        *current_user_id.lock().await = None;
+                        pending_sessions.lock().await.clear();
+                        active_probes.lock().await.clear();
+                        *current_server_host.lock().await = extract_host(&server_url);
+
+                        if let Some(creds) = saved_session.as_mut() {
+                            creds.server_url = server_url.clone();
+                            let creds_clone = creds.clone();
+                            pending_creds = Some(creds_clone.clone());
+                            ws_gen += 1;
+                            tracing::info!("正在动态切换聊天服务器至: {}", server_url);
+                            match tokio::time::timeout(
+                                Duration::from_secs(5),
+                                connect_secure_tcp(&server_url, ws_gen, ws_in_tx.clone()),
+                            )
+                            .await
+                            {
+                                Ok(Ok(ws)) => {
+                                    last_server_activity = tokio::time::Instant::now();
+                                    let _ = ws.out_tx.send(ClientPacket::Login {
+                                        username: creds_clone.username,
+                                        password: creds_clone.password,
+                                    });
+                                    active_ws = Some(ws);
+                                }
+                                Ok(Err(e)) => {
+                                    reconnect_attempt = 1;
+                                    let delay_secs = reconnect_backoff_secs(reconnect_attempt);
+                                    reconnect_deadline = Some(
+                                        tokio::time::Instant::now()
+                                            + Duration::from_secs(delay_secs),
+                                    );
+                                    let _ = ui_tx.unbounded_send(UiEvent::Toast {
+                                        message: format!("无法连接新服务器 ({server_url}): {e}"),
+                                        is_error: true,
+                                    });
+                                    let _ = ui_tx.unbounded_send(UiEvent::Reconnecting {
+                                        attempt: reconnect_attempt,
+                                        delay_secs,
+                                    });
+                                }
+                                Err(_) => {
+                                    reconnect_attempt = 1;
+                                    let delay_secs = reconnect_backoff_secs(reconnect_attempt);
+                                    reconnect_deadline = Some(
+                                        tokio::time::Instant::now()
+                                            + Duration::from_secs(delay_secs),
+                                    );
+                                    let _ = ui_tx.unbounded_send(UiEvent::Toast {
+                                        message: format!("连接新服务器超时 ({server_url})"),
+                                        is_error: true,
+                                    });
+                                    let _ = ui_tx.unbounded_send(UiEvent::Reconnecting {
+                                        attempt: reconnect_attempt,
+                                        delay_secs,
+                                    });
+                                }
+                            }
                         }
                     }
                     BackendCommand::Disconnect => {
@@ -1387,8 +1457,30 @@ mod tests {
         })
         .await;
 
+        // 7. Dynamically switch to a fresh server running on a DIFFERENT port with the same DB!
+        let server3 = chat_server::start_server(
+            "127.0.0.1:0".parse().unwrap(),
+            "127.0.0.1:0".parse().unwrap(),
+            &db_path,
+        )
+        .await
+        .expect("start server3 on new port");
+        assert_ne!(server3.tcp_addr, tcp_addr);
+        backend.send(BackendCommand::SwitchServer {
+            server_url: format!("{}#{}", server3.tcp_addr, server3.server_fingerprint_sha256),
+        });
+        wait_event(&mut ui_rx, Duration::from_secs(5), |e| {
+            matches!(e, UiEvent::AuthOk { user } if user.username == "reconn_user")
+        })
+        .await;
+        wait_event(&mut ui_rx, Duration::from_secs(5), |e| {
+            matches!(e, UiEvent::StateSynced { .. })
+        })
+        .await;
+
         backend.send(BackendCommand::Disconnect);
         server2.shutdown();
+        server3.shutdown();
         let _ = tokio::fs::remove_dir_all(&tmp).await;
     }
 }

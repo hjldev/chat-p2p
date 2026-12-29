@@ -101,16 +101,35 @@ pub fn render_list_panel(app: &mut ChatApp, cx: &mut Context<ChatApp>) -> impl I
                     )
                     .child(
                         div()
-                            .id("btn-reconnect-now")
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
                             .flex_shrink_0()
-                            .cursor_pointer()
-                            .text_size(px(11.0))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(colors::c(colors::INFO_BLUE))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.reconnect_now(cx);
-                            }))
-                            .child("立即重连"),
+                            .child(
+                                div()
+                                    .id("btn-change-server")
+                                    .cursor_pointer()
+                                    .text_size(px(11.0))
+                                    .text_color(colors::c(0xA85B00))
+                                    .hover(|s| s.text_color(colors::c(colors::TEXT_PRIMARY)))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_settings_modal(window, cx);
+                                    }))
+                                    .child("改地址"),
+                            )
+                            .child(
+                                div()
+                                    .id("btn-reconnect-now")
+                                    .cursor_pointer()
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(colors::c(colors::INFO_BLUE))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.reconnect_now(cx);
+                                    }))
+                                    .child("立即重连"),
+                            ),
                     ),
             )
         })

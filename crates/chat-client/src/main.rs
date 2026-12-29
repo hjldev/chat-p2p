@@ -2,9 +2,12 @@
 
 mod app_state;
 mod backend;
+mod config;
+mod notify;
 mod theme;
 mod views;
 
+use config::ClientConfig;
 use gpui_kit::assets::AllAssets;
 use gpui_kit::*;
 use std::path::PathBuf;
@@ -12,14 +15,14 @@ use tracing_subscriber::EnvFilter;
 use views::root::{ChatApp, LaunchConfig};
 
 struct Args {
-    server: String,
+    server: Option<String>,
     downloads: Option<PathBuf>,
     title: String,
     user: Option<String>,
 }
 
 fn parse_args() -> Args {
-    let mut server = "127.0.0.1:9000".to_string();
+    let mut server = None;
     let mut downloads = None;
     let mut title = "微连 ChatP2P".to_string();
     let mut user = None;
@@ -29,7 +32,7 @@ fn parse_args() -> Args {
         match arg.as_str() {
             "--server" => {
                 if let Some(v) = it.next() {
-                    server = v;
+                    server = Some(v);
                 }
             }
             "--downloads" => {
@@ -78,11 +81,22 @@ fn main() {
             .unwrap_or_else(|| PathBuf::from("."))
             .join("ChatP2P")
     });
+    let config_path = ClientConfig::default_path();
+    let saved_config = ClientConfig::load_from(&config_path);
+    let server_url = args
+        .server
+        .unwrap_or_else(|| saved_config.server_addr.clone());
+    let prefill_username = args
+        .user
+        .or_else(|| saved_config.last_username.clone());
 
     let config = LaunchConfig {
-        server_url: args.server,
+        server_url,
         downloads_dir,
-        prefill_username: args.user,
+        prefill_username,
+        window_title: args.title.clone(),
+        config_path,
+        saved_config,
     };
     let window_title = args.title;
 
@@ -90,6 +104,7 @@ fn main() {
         .with_assets(AllAssets)
         .run(move |cx: &mut App| {
             gpui_kit::init(cx);
+            cx.set_app_identity("com.chatp2p.desktop", "微连 ChatP2P");
             gpui_kit::component::Theme::set_scrollbar_mode(
                 gpui_kit::component::scroll::ScrollbarMode::Hover,
                 cx,
@@ -106,10 +121,23 @@ fn main() {
                 ..Default::default()
             };
 
-            gpui_kit::open_window(options, cx, move |window, cx| {
+            let (window_handle, app_entity) = gpui_kit::open_window(options, cx, move |window, cx| {
                 cx.new(|cx| ChatApp::new(config.clone(), window, cx))
             })
             .expect("failed to open ChatP2P window");
+
+            // Clicking an OS desktop notification brings the window forward and opens that chat.
+            cx.on_system_notification_response(move |response, cx| {
+                cx.activate(true);
+                let tag = response.tag.clone();
+                let app = app_entity.clone();
+                let _ = window_handle.update(cx, |_, window, cx| {
+                    window.activate_window();
+                    app.update(cx, |chat_app, cx| {
+                        chat_app.handle_system_notification_click(tag.as_ref(), cx);
+                    });
+                });
+            });
 
             cx.activate(true);
         });

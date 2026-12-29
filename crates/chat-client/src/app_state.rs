@@ -81,6 +81,24 @@ pub struct SystemNotice {
     pub created_at_ms: i64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AlertTarget {
+    ChatPeer(String),
+    NewFriends,
+    None,
+}
+
+/// Clickable WeChat-style floating in-app message notification card.
+#[derive(Debug, Clone)]
+pub struct IncomingAlert {
+    pub seq: u64,
+    pub sender_name: String,
+    pub avatar_color: u32,
+    pub badge_label: String,
+    pub preview: String,
+    pub target: AlertTarget,
+}
+
 /// Unified chronological item rendered inside a friend's chat timeline.
 #[derive(Debug, Clone)]
 pub enum TimelineItem {
@@ -135,6 +153,18 @@ pub struct ClientState {
     pub local_nat_type: NatType,
     pub simulate_nat_block: bool,
 
+    /// Server address configuration & dynamic settings modal state.
+    pub current_server_addr: String,
+    pub recent_servers: Vec<String>,
+    pub settings_open: bool,
+    pub settings_error: Option<String>,
+    pub switching_server: bool,
+
+    /// Notification preferences & active clickable floating message alert.
+    pub notifications_enabled: bool,
+    pub notification_sound: bool,
+    pub incoming_alert: Option<IncomingAlert>,
+
     /// Ephemeral top toast banner (errors or quick feedback).
     pub toast: Option<(String, bool)>,
 }
@@ -166,6 +196,14 @@ impl Default for ClientState {
             reflexive_addr: None,
             local_nat_type: NatType::Unknown,
             simulate_nat_block: false,
+            current_server_addr: crate::config::DEFAULT_SERVER_ADDR.to_string(),
+            recent_servers: vec![crate::config::DEFAULT_SERVER_ADDR.to_string()],
+            settings_open: false,
+            settings_error: None,
+            switching_server: false,
+            notifications_enabled: true,
+            notification_sound: true,
+            incoming_alert: None,
             toast: None,
         }
     }
@@ -284,15 +322,27 @@ impl ClientState {
         items
     }
 
+    pub fn total_attention_count(&self) -> usize {
+        self.total_unread() as usize + self.pending_incoming_requests()
+    }
+
     pub fn reset_on_logout(&mut self) {
         let nat_block = self.simulate_nat_block;
         let local_udp = self.local_udp_addr;
         let reflexive = self.reflexive_addr;
         let nat_type = self.local_nat_type;
+        let current_server = self.current_server_addr.clone();
+        let recent_servers = self.recent_servers.clone();
+        let notifications_enabled = self.notifications_enabled;
+        let notification_sound = self.notification_sound;
         *self = Self::default();
         self.simulate_nat_block = nat_block;
         self.local_udp_addr = local_udp;
         self.reflexive_addr = reflexive;
         self.local_nat_type = nat_type;
+        self.current_server_addr = current_server;
+        self.recent_servers = recent_servers;
+        self.notifications_enabled = notifications_enabled;
+        self.notification_sound = notification_sound;
     }
 }

@@ -1,9 +1,13 @@
 use crate::app_state::{
-    ActiveTab, AuthMode, ClientState, FileTransferStatus, PeerP2pStatus,
+    ActiveTab, AlertTarget, AuthMode, ClientState, ContactsSubView, FileTransferStatus,
+    IncomingAlert, PeerP2pStatus,
 };
 use crate::backend::{BackendCommand, BackendHandle, UiEvent};
-use crate::theme::colors;
-use crate::views::{chat_panel, contacts_panel, list_panel, login, sidebar};
+use crate::config::ClientConfig;
+use crate::notify;
+use crate::theme::{colors, render_avatar};
+use crate::views::{chat_panel, contacts_panel, list_panel, login, settings_modal, sidebar};
+use chat_protocol::{ServerEndpoint, format_bytes};
 use futures_util::StreamExt;
 use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
 use gpui_kit::*;
@@ -14,11 +18,19 @@ pub struct LaunchConfig {
     pub server_url: String,
     pub downloads_dir: PathBuf,
     pub prefill_username: Option<String>,
+    pub window_title: String,
+    pub config_path: PathBuf,
+    pub saved_config: ClientConfig,
 }
 
 pub struct ChatApp {
     pub state: ClientState,
     pub backend: BackendHandle,
+    config_path: PathBuf,
+    saved_config: ClientConfig,
+    base_window_title: String,
+    last_window_title: String,
+    alert_seq: u64,
 
     // Login / register form inputs
     pub server_input: Entity<InputState>,
@@ -31,6 +43,7 @@ pub struct ChatApp {
     pub friend_search_input: Entity<InputState>,
     pub friend_greeting_input: Entity<InputState>,
     pub chat_composer: Entity<TextareaState>,
+    pub settings_server_input: Entity<InputState>,
 
     // Scroll handles for smooth WeChat scrolling
     pub list_scroll: ScrollHandle,
@@ -81,8 +94,24 @@ impl ChatApp {
                 .soft_wrap(true)
                 .rows(3)
         });
+        let settings_server_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(config.server_url.clone())
+                .placeholder("例如 127.0.0.1:9000 或 域名:9000")
+        });
 
         let mut subscriptions = Vec::new();
+
+        // Enter in settings server input saves and immediately switches connection.
+        subscriptions.push(cx.subscribe_in(
+            &settings_server_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.apply_server_settings(true, window, cx);
+                }
+            },
+        ));
 
         // Enter in chat composer sends text message via server.
         subscriptions.push(cx.subscribe_in(
@@ -128,11 +157,18 @@ impl ChatApp {
             },
         ));
 
-        // Bridge background Tokio UiEvents into GPUI foreground state reactively.
-        cx.spawn(async move |this, cx| {
+        // When user clicks back into the window, clear unread count for the currently open chat.
+        subscriptions.push(cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active() {
+                this.mark_active_chat_read_if_needed(window, cx);
+            }
+        }));
+
+        // Bridge background Tokio UiEvents into GPUI foreground state reactively (with Window access).
+        cx.spawn_in(window, async move |this, cx| {
             while let Some(ev) = ui_rx.next().await {
-                let ok = this.update(cx, |app, cx| {
-                    app.apply_ui_event(ev, cx);
+                let ok = this.update_in(cx, |app, window, cx| {
+                    app.apply_ui_event(ev, window, cx);
                 });
                 if ok.is_err() {
                     break;
@@ -141,9 +177,20 @@ impl ChatApp {
         })
         .detach();
 
+        let mut state = ClientState::default();
+        state.current_server_addr = config.server_url.clone();
+        state.recent_servers = config.saved_config.recent_servers.clone();
+        state.notifications_enabled = config.saved_config.notifications_enabled;
+        state.notification_sound = config.saved_config.notification_sound;
+
         Self {
-            state: ClientState::default(),
+            state,
             backend,
+            config_path: config.config_path,
+            saved_config: config.saved_config,
+            base_window_title: config.window_title.clone(),
+            last_window_title: config.window_title,
+            alert_seq: 0,
             server_input,
             username_input,
             nickname_input,
@@ -152,11 +199,119 @@ impl ChatApp {
             friend_search_input,
             friend_greeting_input,
             chat_composer,
+            settings_server_input,
             list_scroll: ScrollHandle::new(),
             chat_scroll: ScrollHandle::new(),
             contacts_scroll: ScrollHandle::new(),
             _subscriptions: subscriptions,
         }
+    }
+
+    pub fn config_path_display(&self) -> String {
+        self.config_path.display().to_string()
+    }
+
+    fn persist_server_addr(&mut self, addr: &str) {
+        self.saved_config.record_server(addr);
+        self.state.current_server_addr = self.saved_config.server_addr.clone();
+        self.state.recent_servers = self.saved_config.recent_servers.clone();
+        if let Err(e) = self.saved_config.save_to(&self.config_path) {
+            tracing::warn!("保存客户端配置失败 ({}): {}", self.config_path.display(), e);
+        }
+    }
+
+    pub fn select_login_recent_server(
+        &mut self,
+        addr: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.server_input.update(cx, |input, cx| {
+            input.set_value(addr, window, cx);
+        });
+        self.state.auth_error = None;
+        cx.notify();
+    }
+
+    pub fn open_settings_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let current = self.state.current_server_addr.clone();
+        self.settings_server_input.update(cx, |input, cx| {
+            input.set_value(current, window, cx);
+        });
+        self.state.settings_error = None;
+        self.state.settings_open = true;
+        cx.notify();
+    }
+
+    pub fn close_settings_modal(&mut self, cx: &mut Context<Self>) {
+        self.state.settings_open = false;
+        self.state.settings_error = None;
+        cx.notify();
+    }
+
+    pub fn fill_settings_server(
+        &mut self,
+        addr: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.settings_server_input.update(cx, |input, cx| {
+            input.set_value(addr, window, cx);
+        });
+        self.state.settings_error = None;
+        cx.notify();
+    }
+
+    pub fn remove_recent_server(&mut self, addr: &str, cx: &mut Context<Self>) {
+        self.saved_config.remove_recent(addr);
+        self.state.recent_servers = self.saved_config.recent_servers.clone();
+        if let Err(e) = self.saved_config.save_to(&self.config_path) {
+            tracing::warn!("保存客户端配置失败: {}", e);
+        }
+        cx.notify();
+    }
+
+    pub fn apply_server_settings(
+        &mut self,
+        reconnect_now: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let addr = self
+            .settings_server_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        if let Err(e) = ServerEndpoint::parse(&addr) {
+            self.state.settings_error = Some(format!("服务器地址无效：{e}"));
+            cx.notify();
+            return;
+        }
+
+        self.persist_server_addr(&addr);
+        self.server_input.update(cx, |input, cx| {
+            input.set_value(addr.clone(), window, cx);
+        });
+        self.state.settings_open = false;
+        self.state.settings_error = None;
+
+        if reconnect_now {
+            self.state.switching_server = true;
+            self.state.connected = false;
+            self.state.reconnecting = true;
+            self.state.reconnect_attempt = 0;
+            self.state.toast = Some((format!("已保存，正在切换到服务器 {addr}..."), false));
+            self.backend.send(BackendCommand::SwitchServer {
+                server_url: addr,
+            });
+        } else {
+            self.state.toast = Some((
+                format!("已保存服务器地址：{addr}（下次重连或启动时生效）"),
+                false,
+            ));
+        }
+        cx.notify();
     }
 
     pub fn submit_auth(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
@@ -173,11 +328,19 @@ impl ChatApp {
             cx.notify();
             return;
         }
+        if let Err(e) = ServerEndpoint::parse(&server_url) {
+            self.state.auth_error = Some(format!("服务器地址无效：{e}"));
+            cx.notify();
+            return;
+        }
         if username.is_empty() || password.is_empty() {
             self.state.auth_error = Some("请输入微信号和密码".to_string());
             cx.notify();
             return;
         }
+
+        // Persist the chosen server address immediately so next launch remembers it automatically.
+        self.persist_server_addr(&server_url);
 
         self.state.auth_busy = true;
         self.state.auth_error = None;
@@ -224,6 +387,13 @@ impl ChatApp {
         {
             conv.unread_count = 0;
         }
+        if matches!(
+            &self.state.incoming_alert,
+            Some(a) if a.target == AlertTarget::ChatPeer(peer_id.clone())
+        ) {
+            self.state.incoming_alert = None;
+        }
+        cx.dismiss_system_notification(&format!("chat:{peer_id}"));
         self.backend.send(BackendCommand::MarkRead {
             peer_user_id: peer_id.clone(),
         });
@@ -232,6 +402,233 @@ impl ChatApp {
         });
         self.chat_scroll.scroll_to_bottom();
         cx.notify();
+    }
+
+    pub fn toggle_notifications_enabled(&mut self, cx: &mut Context<Self>) {
+        let next = !self.state.notifications_enabled;
+        self.state.notifications_enabled = next;
+        self.saved_config.notifications_enabled = next;
+        let _ = self.saved_config.save_to(&self.config_path);
+        if !next {
+            self.state.incoming_alert = None;
+        }
+        self.state.toast = Some((
+            if next {
+                "已开启消息提醒（桌面通知、应用内悬浮提醒与任务栏提示）".to_string()
+            } else {
+                "已开启消息免打扰（仍保留未读红点与标题栏计数）".to_string()
+            },
+            false,
+        ));
+        cx.notify();
+    }
+
+    pub fn toggle_notification_sound(&mut self, cx: &mut Context<Self>) {
+        let next = !self.state.notification_sound;
+        self.state.notification_sound = next;
+        self.saved_config.notification_sound = next;
+        let _ = self.saved_config.save_to(&self.config_path);
+        if next {
+            notify::play_notification_sound();
+        }
+        cx.notify();
+    }
+
+    pub fn trigger_test_notification(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.state.notification_sound {
+            notify::play_notification_sound();
+        }
+        if self.state.notifications_enabled {
+            cx.show_system_notification(SystemNotification {
+                tag: "test_notification".into(),
+                title: "微连 ChatP2P 消息提醒测试".into(),
+                body: "收到新消息、P2P 文件或好友申请时会通过此方式提醒你。".into(),
+                actions: vec![],
+            });
+            self.show_in_app_alert(
+                "微连消息提醒".to_string(),
+                colors::WECHAT_GREEN,
+                "测试提醒".to_string(),
+                "通知与提示音工作正常，后台收到新消息时会自动弹出提醒。".to_string(),
+                AlertTarget::None,
+                cx,
+            );
+            window.request_attention();
+        } else {
+            self.state.toast = Some(("当前处于免打扰模式，请先开启消息提醒后再测试".to_string(), true));
+        }
+        cx.notify();
+    }
+
+    pub fn handle_system_notification_click(&mut self, tag: &str, cx: &mut Context<Self>) {
+        if let Some(peer_id) = tag.strip_prefix("chat:") {
+            self.open_chat_with(peer_id.to_string(), cx);
+        } else if tag == "friend_requests" {
+            self.state.active_tab = ActiveTab::Contacts;
+            self.state.contacts_subview = ContactsSubView::NewFriends;
+            if matches!(
+                &self.state.incoming_alert,
+                Some(a) if a.target == AlertTarget::NewFriends
+            ) {
+                self.state.incoming_alert = None;
+            }
+            cx.dismiss_system_notification("friend_requests");
+            cx.notify();
+        }
+    }
+
+    pub fn activate_incoming_alert(&mut self, cx: &mut Context<Self>) {
+        let Some(alert) = self.state.incoming_alert.take() else {
+            return;
+        };
+        match alert.target {
+            AlertTarget::ChatPeer(peer_id) => {
+                self.open_chat_with(peer_id, cx);
+            }
+            AlertTarget::NewFriends => {
+                self.state.active_tab = ActiveTab::Contacts;
+                self.state.contacts_subview = ContactsSubView::NewFriends;
+                cx.dismiss_system_notification("friend_requests");
+                cx.notify();
+            }
+            AlertTarget::None => {
+                cx.notify();
+            }
+        }
+    }
+
+    pub fn dismiss_incoming_alert(&mut self, cx: &mut Context<Self>) {
+        self.state.incoming_alert = None;
+        cx.notify();
+    }
+
+    fn sync_window_title(&mut self, window: &mut Window) {
+        let count = if self.state.me.is_some() {
+            self.state.total_attention_count()
+        } else {
+            0
+        };
+        let desired = notify::format_window_title(&self.base_window_title, count);
+        if desired != self.last_window_title {
+            window.set_window_title(&desired);
+            self.last_window_title = desired;
+        }
+    }
+
+    fn mark_active_chat_read_if_needed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.state.active_tab != ActiveTab::Chats {
+            return;
+        }
+        let Some(peer_id) = self.state.selected_chat_peer_id.clone() else {
+            return;
+        };
+        let mut cleared = false;
+        if let Some(conv) = self
+            .state
+            .conversations
+            .iter_mut()
+            .find(|c| c.peer.id == peer_id)
+        {
+            if conv.unread_count > 0 {
+                conv.unread_count = 0;
+                cleared = true;
+            }
+        }
+        if cleared {
+            self.backend.send(BackendCommand::MarkRead {
+                peer_user_id: peer_id.clone(),
+            });
+            cx.dismiss_system_notification(&format!("chat:{peer_id}"));
+            if matches!(
+                &self.state.incoming_alert,
+                Some(a) if a.target == AlertTarget::ChatPeer(peer_id.clone())
+            ) {
+                self.state.incoming_alert = None;
+            }
+            self.sync_window_title(window);
+            cx.notify();
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_incoming_notification(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        tag: String,
+        sender_name: String,
+        avatar_color: u32,
+        badge_label: String,
+        preview: String,
+        target: AlertTarget,
+        show_banner_if_active: bool,
+    ) {
+        let window_active = window.is_window_active();
+        if self.state.notification_sound && (show_banner_if_active || !window_active) {
+            notify::play_notification_sound();
+        }
+        if !self.state.notifications_enabled {
+            return;
+        }
+
+        let short_preview = notify::truncate_preview(&preview, 64);
+        if !window_active {
+            window.request_attention();
+            cx.show_system_notification(SystemNotification {
+                tag: tag.into(),
+                title: sender_name.clone().into(),
+                body: short_preview.clone().into(),
+                actions: vec![],
+            });
+        }
+        if show_banner_if_active || !window_active {
+            self.show_in_app_alert(
+                sender_name,
+                avatar_color,
+                badge_label,
+                short_preview,
+                target,
+                cx,
+            );
+        }
+    }
+
+    fn show_in_app_alert(
+        &mut self,
+        sender_name: String,
+        avatar_color: u32,
+        badge_label: String,
+        preview: String,
+        target: AlertTarget,
+        cx: &mut Context<Self>,
+    ) {
+        self.alert_seq = self.alert_seq.wrapping_add(1);
+        let seq = self.alert_seq;
+        self.state.incoming_alert = Some(IncomingAlert {
+            seq,
+            sender_name,
+            avatar_color,
+            badge_label,
+            preview,
+            target,
+        });
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(4_500))
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app
+                    .state
+                    .incoming_alert
+                    .as_ref()
+                    .is_some_and(|a| a.seq == seq)
+                {
+                    app.state.incoming_alert = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     pub fn send_current_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -358,17 +755,43 @@ impl ChatApp {
         cx.notify();
     }
 
-    fn apply_ui_event(&mut self, ev: UiEvent, cx: &mut Context<Self>) {
+    fn apply_ui_event(&mut self, ev: UiEvent, window: &mut Window, cx: &mut Context<Self>) {
         match ev {
             UiEvent::AuthOk { user } => {
                 let was_reconnecting = self.state.reconnecting;
+                let was_switching = self.state.switching_server;
+                let user_changed = self
+                    .state
+                    .me
+                    .as_ref()
+                    .is_some_and(|prev| prev.id != user.id);
+
+                if user_changed {
+                    self.state.selected_chat_peer_id = None;
+                    self.state.messages_by_peer.clear();
+                    self.state.transfers_by_peer.clear();
+                    self.state.notices_by_peer.clear();
+                    self.state.p2p_status_by_peer.clear();
+                }
+
+                if self.saved_config.last_username.as_deref() != Some(user.username.as_str()) {
+                    self.saved_config.last_username = Some(user.username.clone());
+                    let _ = self.saved_config.save_to(&self.config_path);
+                }
+
                 self.state.auth_busy = false;
                 self.state.auth_error = None;
                 self.state.connected = true;
                 self.state.reconnecting = false;
+                self.state.switching_server = false;
                 self.state.reconnect_attempt = 0;
                 self.state.me = Some(user);
-                if was_reconnecting {
+                if was_switching {
+                    self.state.toast = Some((
+                        format!("已切换并连接到服务器：{}", self.state.current_server_addr),
+                        false,
+                    ));
+                } else if was_reconnecting {
                     self.state.toast = Some((
                         "已自动重新连接服务器，消息与好友状态已同步".to_string(),
                         false,
@@ -376,10 +799,18 @@ impl ChatApp {
                 }
             }
             UiEvent::AuthError(msg) => {
+                let was_switching = self.state.switching_server;
                 self.state.auth_busy = false;
                 self.state.reconnecting = false;
+                self.state.switching_server = false;
                 self.state.connected = false;
-                if self.state.me.is_some() {
+                if was_switching {
+                    let target = self.state.current_server_addr.clone();
+                    self.state.reset_on_logout();
+                    self.state.auth_error = Some(format!(
+                        "已切换至新服务器（{target}），但自动登录失败：{msg}，请使用该服务器账号登录或注册"
+                    ));
+                } else if self.state.me.is_some() {
                     self.state.toast = Some((format!("自动重连认证失败: {msg}，请重新登录"), true));
                 } else {
                     self.state.auth_error = Some(msg);
@@ -443,13 +874,32 @@ impl ChatApp {
                     .me
                     .as_ref()
                     .is_some_and(|me| req.to_user.id == me.id);
-                if is_incoming {
-                    self.state.toast = Some((
-                        format!("收到来自 {} 的好友请求", req.from_user.nickname),
-                        false,
-                    ));
-                }
+                let sender_name = req.from_user.nickname.clone();
+                let sender_color = req.from_user.avatar_color;
+                let greeting = req.greeting.clone();
                 self.state.friend_requests.insert(0, req);
+
+                if is_incoming {
+                    let viewing_new_friends = window.is_window_active()
+                        && self.state.active_tab == ActiveTab::Contacts
+                        && self.state.contacts_subview == ContactsSubView::NewFriends;
+                    let body = if greeting.trim().is_empty() {
+                        "请求添加你为好友".to_string()
+                    } else {
+                        format!("验证消息：{greeting}")
+                    };
+                    self.dispatch_incoming_notification(
+                        window,
+                        cx,
+                        "friend_requests".to_string(),
+                        format!("{sender_name} 请求加你为好友"),
+                        sender_color,
+                        "新的朋友".to_string(),
+                        body,
+                        AlertTarget::NewFriends,
+                        !viewing_new_friends,
+                    );
+                }
             }
             UiEvent::FriendRequestUpdated {
                 request,
@@ -518,35 +968,56 @@ impl ChatApp {
                 let Some(me_id) = self.state.me.as_ref().map(|m| m.id.clone()) else {
                     return;
                 };
-                let peer_id = if msg.from_user_id == me_id {
+                let is_incoming = msg.from_user_id != me_id;
+                let peer_id = if !is_incoming {
                     msg.to_user_id.clone()
                 } else {
                     msg.from_user_id.clone()
                 };
                 let list = self.state.messages_by_peer.entry(peer_id.clone()).or_default();
-                if !list.iter().any(|m| m.id == msg.id) {
+                let is_new = !list.iter().any(|m| m.id == msg.id);
+                if is_new {
                     list.push(msg.clone());
                 }
 
-                let is_viewing = self.state.active_tab == ActiveTab::Chats
+                let is_viewing_pane = self.state.active_tab == ActiveTab::Chats
                     && self.state.selected_chat_peer_id.as_deref() == Some(peer_id.as_str());
-                let inc_unread = msg.from_user_id != me_id && !is_viewing;
-                if is_viewing && msg.from_user_id != me_id {
+                let is_actively_reading = window.is_window_active() && is_viewing_pane;
+                let inc_unread = is_incoming && is_new && !is_actively_reading;
+                if is_actively_reading && is_incoming {
                     self.backend.send(BackendCommand::MarkRead {
                         peer_user_id: peer_id.clone(),
                     });
                 }
 
-                if let Some(peer_profile) = self.state.find_peer(&peer_id).cloned() {
+                let peer_profile = self.state.find_peer(&peer_id).cloned();
+                if let Some(peer) = peer_profile.clone() {
                     self.state.upsert_conversation_preview(
-                        peer_profile,
+                        peer,
                         msg.content.clone(),
                         msg.created_at_ms,
                         inc_unread,
                     );
                 }
-                if is_viewing {
+                if is_viewing_pane {
                     self.chat_scroll.scroll_to_bottom();
+                }
+
+                if is_incoming && is_new && !is_actively_reading {
+                    let (sender_name, avatar_color) = peer_profile
+                        .map(|p| (p.nickname, p.avatar_color))
+                        .unwrap_or_else(|| ("好友消息".to_string(), colors::WECHAT_GREEN));
+                    self.dispatch_incoming_notification(
+                        window,
+                        cx,
+                        format!("chat:{peer_id}"),
+                        sender_name,
+                        avatar_color,
+                        "新消息".to_string(),
+                        msg.content,
+                        AlertTarget::ChatPeer(peer_id),
+                        !is_viewing_pane,
+                    );
                 }
             }
             UiEvent::StunUpdated {
@@ -597,28 +1068,55 @@ impl ChatApp {
                 let peer_id = item.peer_user_id.clone();
                 let is_incoming = item.direction == crate::app_state::TransferDirection::Incoming;
                 let file_name = item.file_name.clone();
+                let file_size = item.file_size;
                 let preview = format!("[P2P文件] {}", item.file_name);
                 let ts = item.created_at_ms;
                 let list = self.state.transfers_by_peer.entry(peer_id.clone()).or_default();
-                if let Some(existing) = list.iter_mut().find(|f| f.transfer_id == item.transfer_id) {
+                let is_new = if let Some(existing) =
+                    list.iter_mut().find(|f| f.transfer_id == item.transfer_id)
+                {
                     *existing = item;
+                    false
                 } else {
                     list.push(item);
-                }
-                let is_viewing = self.state.active_tab == ActiveTab::Chats
+                    true
+                };
+                let is_viewing_pane = self.state.active_tab == ActiveTab::Chats
                     && self.state.selected_chat_peer_id.as_deref() == Some(peer_id.as_str());
-                if let Some(peer) = self.state.find_peer(&peer_id).cloned() {
-                    if is_incoming && !is_viewing {
-                        self.state.toast = Some((
-                            format!("⚡ {} 通过 P2P 直连发来文件「{}」", peer.nickname, file_name),
-                            false,
-                        ));
-                    }
-                    self.state
-                        .upsert_conversation_preview(peer, preview, ts, !is_viewing);
+                let is_actively_reading = window.is_window_active() && is_viewing_pane;
+                let peer_profile = self.state.find_peer(&peer_id).cloned();
+                if let Some(peer) = peer_profile.clone() {
+                    self.state.upsert_conversation_preview(
+                        peer,
+                        preview,
+                        ts,
+                        is_incoming && is_new && !is_actively_reading,
+                    );
                 }
-                if is_viewing {
+                if is_viewing_pane {
                     self.chat_scroll.scroll_to_bottom();
+                }
+                if is_incoming && is_new {
+                    let (sender_name, avatar_color) = peer_profile
+                        .map(|p| (p.nickname, p.avatar_color))
+                        .unwrap_or_else(|| ("好友".to_string(), colors::WECHAT_GREEN));
+                    if is_actively_reading {
+                        if self.state.notification_sound {
+                            notify::play_notification_sound();
+                        }
+                    } else {
+                        self.dispatch_incoming_notification(
+                            window,
+                            cx,
+                            format!("chat:{peer_id}"),
+                            format!("{sender_name} 发来 P2P 文件"),
+                            avatar_color,
+                            "P2P 文件".to_string(),
+                            format!("📎 {} ({})", file_name, format_bytes(file_size)),
+                            AlertTarget::ChatPeer(peer_id),
+                            !is_viewing_pane,
+                        );
+                    }
                 }
             }
             UiEvent::FileTransferStatusUpdated {
@@ -645,12 +1143,14 @@ impl ChatApp {
                 }
             }
         }
+        self.sync_window_title(window);
         cx.notify();
     }
 }
 
 impl Render for ChatApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_window_title(window);
         if self.state.me.is_none() {
             return login::render_login(self, window, cx).into_any_element();
         }
@@ -704,6 +1204,122 @@ impl Render for ChatApp {
             }
         };
 
+        let alert_top_offset = if self.state.toast.is_some() {
+            px(58.0)
+        } else {
+            px(14.0)
+        };
+        let incoming_alert_card = self.state.incoming_alert.clone().map(|alert| {
+            div()
+                .id("incoming-msg-alert-card")
+                .absolute()
+                .top(alert_top_offset)
+                .right(px(16.0))
+                .w(px(320.0))
+                .p_3()
+                .rounded(px(10.0))
+                .bg(rgb(0xFFFFFF))
+                .border_1()
+                .border_color(colors::c(0xDCE2E8))
+                .shadow_lg()
+                .cursor_pointer()
+                .hover(|s| s.bg(colors::c(0xF8FAF9)))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.activate_incoming_alert(cx);
+                }))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_start()
+                        .gap_3()
+                        .child(render_avatar(
+                            &alert.sender_name,
+                            alert.avatar_color,
+                            38.0,
+                            None,
+                        ))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .flex_1()
+                                .min_w_0()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap_1()
+                                                .min_w_0()
+                                                .child(
+                                                    div()
+                                                        .text_sm()
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(colors::c(
+                                                            colors::TEXT_PRIMARY,
+                                                        ))
+                                                        .truncate()
+                                                        .child(alert.sender_name),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_shrink_0()
+                                                        .px(px(5.0))
+                                                        .py(px(1.0))
+                                                        .rounded(px(4.0))
+                                                        .bg(colors::c(colors::WECHAT_GREEN_SOFT))
+                                                        .text_size(px(10.0))
+                                                        .text_color(colors::c(0x137A3F))
+                                                        .child(alert.badge_label),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("dismiss-incoming-alert")
+                                                .flex_shrink_0()
+                                                .px_1()
+                                                .rounded(px(4.0))
+                                                .text_xs()
+                                                .text_color(colors::c(colors::TEXT_MUTED))
+                                                .hover(|s| s.bg(colors::c(0xEFEFEF)))
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.dismiss_incoming_alert(cx);
+                                                }))
+                                                .child("✕"),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(colors::c(colors::TEXT_SECONDARY))
+                                        .truncate()
+                                        .child(alert.preview),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(10.0))
+                                        .text_color(colors::c(colors::TEXT_MUTED))
+                                        .child("点击查看消息"),
+                                ),
+                        ),
+                )
+        });
+
+        let modal_overlay = if self.state.settings_open {
+            Some(settings_modal::render_settings_modal(self, window, cx).into_any_element())
+        } else {
+            None
+        };
+
         div()
             .relative()
             .flex()
@@ -714,7 +1330,9 @@ impl Render for ChatApp {
             .child(sidebar::render_sidebar(self, cx))
             .child(list_panel::render_list_panel(self, cx))
             .child(right_pane)
+            .children(modal_overlay)
             .children(toast_banner)
+            .children(incoming_alert_card)
             .into_any_element()
     }
 }

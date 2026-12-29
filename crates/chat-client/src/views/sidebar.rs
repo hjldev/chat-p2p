@@ -13,6 +13,8 @@ pub fn render_sidebar(app: &mut ChatApp, cx: &mut Context<ChatApp>) -> impl Into
     let pending_reqs = app.state.pending_incoming_requests();
     let active_tab = app.state.active_tab;
     let nat_blocked = app.state.simulate_nat_block;
+    let settings_open = app.state.settings_open;
+    let notifications_enabled = app.state.notifications_enabled;
 
     div()
         .flex()
@@ -39,18 +41,19 @@ pub fn render_sidebar(app: &mut ChatApp, cx: &mut Context<ChatApp>) -> impl Into
                         .child(render_avatar(&me.nickname, me.avatar_color, 38.0, Some(app.state.connected)))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             let nat_label = this.state.local_nat_type.label_zh();
+                            let srv = this.state.current_server_addr.as_str();
                             let info = match (this.state.reflexive_addr, this.state.local_udp_addr) {
                                 (Some(r), Some(l)) => format!(
-                                    "当前账号：{} (@{}) | {} | STUN 外网 {} | 本地 UDP :{}",
-                                    me.nickname, me.username, nat_label, r, l.port()
+                                    "当前账号：{} (@{}) | 服务器 {} | {} | STUN 外网 {} | 本地 UDP :{}",
+                                    me.nickname, me.username, srv, nat_label, r, l.port()
                                 ),
                                 (None, Some(l)) => format!(
-                                    "当前账号：{} (@{}) | {} | 本地 P2P UDP :{}",
-                                    me.nickname, me.username, nat_label, l.port()
+                                    "当前账号：{} (@{}) | 服务器 {} | {} | 本地 P2P UDP :{}",
+                                    me.nickname, me.username, srv, nat_label, l.port()
                                 ),
                                 _ => format!(
-                                    "当前账号：{} (@{}) | {}",
-                                    me.nickname, me.username, nat_label
+                                    "当前账号：{} (@{}) | 服务器 {} | {}",
+                                    me.nickname, me.username, srv, nat_label
                                 ),
                             };
                             this.state.toast = Some((info, false));
@@ -130,6 +133,84 @@ pub fn render_sidebar(app: &mut ChatApp, cx: &mut Context<ChatApp>) -> impl Into
                                     colors::c(colors::SIDEBAR_ICON)
                                 })
                                 .child(if nat_blocked { "禁直连" } else { "P2P" }),
+                        ),
+                )
+                // Quick notification mute / unmute toggle
+                .child(
+                    div()
+                        .id("nav-notify-toggle")
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .justify_center()
+                        .w(px(42.0))
+                        .h(px(42.0))
+                        .rounded(px(8.0))
+                        .cursor_pointer()
+                        .bg(colors::c(colors::SIDEBAR_BG))
+                        .hover(|s| s.bg(colors::c(colors::SIDEBAR_HOVER)))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.toggle_notifications_enabled(cx);
+                        }))
+                        .child(
+                            Icon::new(if notifications_enabled {
+                                IconName::Bell
+                            } else {
+                                IconName::BellOff
+                            })
+                            .size(px(19.0))
+                            .text_color(if notifications_enabled {
+                                colors::c(colors::WECHAT_GREEN)
+                            } else {
+                                colors::c(colors::SIDEBAR_ICON)
+                            }),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(9.0))
+                                .text_color(colors::c(colors::SIDEBAR_ICON))
+                                .child(if notifications_enabled { "提醒" } else { "免打扰" }),
+                        ),
+                )
+                // Dynamic server & network settings button
+                .child(
+                    div()
+                        .id("nav-settings")
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .justify_center()
+                        .w(px(42.0))
+                        .h(px(42.0))
+                        .rounded(px(8.0))
+                        .cursor_pointer()
+                        .bg(if settings_open {
+                            colors::c(colors::SIDEBAR_HOVER)
+                        } else {
+                            colors::c(colors::SIDEBAR_BG)
+                        })
+                        .hover(|s| s.bg(colors::c(colors::SIDEBAR_HOVER)))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.open_settings_modal(window, cx);
+                        }))
+                        .child(
+                            Icon::new(IconName::Settings)
+                                .size(px(19.0))
+                                .text_color(if settings_open {
+                                    colors::c(colors::WECHAT_GREEN)
+                                } else {
+                                    colors::c(colors::SIDEBAR_ICON)
+                                }),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(9.0))
+                                .text_color(if settings_open {
+                                    colors::c(colors::WECHAT_GREEN)
+                                } else {
+                                    colors::c(colors::SIDEBAR_ICON)
+                                })
+                                .child("设置"),
                         ),
                 )
                 // Logout button
