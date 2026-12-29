@@ -1,32 +1,30 @@
 use crate::binary::{BinaryCodecError, BinaryPacket};
-use ring::aead::{Aad, CHACHA20_POLY1305, LessSafeKey, Nonce, UnboundKey};
-use ring::agreement::{EphemeralPrivateKey, UnparsedPublicKey, X25519, agree_ephemeral};
-use ring::hkdf::{HKDF_SHA256, KeyType, Salt};
-use ring::rand::{SecureRandom, SystemRandom};
-use ring::signature::{ED25519, Ed25519KeyPair, KeyPair, UnparsedPublicKey as SigPublicKey};
+use ring::rand::SystemRandom;
+use ring::signature::{Ed25519KeyPair, KeyPair};
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::crypto::CryptoProvider;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
+use rustls::{CertificateError, DigitallySignedStruct, Error as TlsError, SignatureScheme};
 use sha2::{Digest, Sha256};
+use std::fmt;
+use std::net::IpAddr;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use thiserror::Error;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, ReadHalf, WriteHalf};
 use tokio::net::TcpStream;
-use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
+use tokio_rustls::{TlsAcceptor, TlsConnector, TlsStream};
 
-const HANDSHAKE_MAGIC: &[u8; 4] = b"CPT1";
-const TRANSCRIPT_DOMAIN: &[u8] = b"chat-p2p-tcp-v1-handshake";
-const INFO_C2S: &[u8] = b"chat-p2p-tcp-v1-c2s";
-const INFO_S2C: &[u8] = b"chat-p2p-tcp-v1-s2c";
-
-const CLIENT_HELLO_LEN: usize = 4 + 32 + 16; // 52 bytes
-const SERVER_HELLO_LEN: usize = 4 + 32 + 16 + 32 + 64; // 148 bytes
-const AEAD_TAG_LEN: usize = 16;
+const TLS_ALPN: &[u8] = b"chat-p2p/1";
+const DEFAULT_SNI_HOST: &str = "chat-p2p.local";
 
 const FLAG_RAW: u8 = 0x00;
 const FLAG_DEFLATE: u8 = 0x01;
 const COMPRESS_THRESHOLD: usize = 256;
-const MAX_FRAME_CIPHERTEXT_LEN: usize = 8 * 1024 * 1024;
+const MAX_FRAME_LEN: usize = 8 * 1024 * 1024;
 const MAX_DECOMPRESSED_LEN: usize = 16 * 1024 * 1024;
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub const DEFAULT_TCP_PORT: u16 = 9000;
@@ -37,18 +35,16 @@ pub enum SecureTcpError {
     Io(#[from] std::io::Error),
     #[error("binary codec error: {0}")]
     Codec(#[from] BinaryCodecError),
-    #[error("handshake timed out")]
+    #[error("TCP connect timed out")]
+    ConnectTimeout,
+    #[error("TLS 1.3 handshake timed out")]
     HandshakeTimeout,
-    #[error("invalid protocol header (expected encrypted ChatP2P TCP v1)")]
-    InvalidProtocolMagic,
-    #[error("server identity signature verification failed")]
-    InvalidServerSignature,
-    #[error("server public key fingerprint mismatch (expected {expected}, got {actual})")]
+    #[error("TLS 1.3 error: {0}")]
+    Tls(String),
+    #[error("server certificate fingerprint mismatch (expected {expected}, got {actual})")]
     FingerprintMismatch { expected: String, actual: String },
     #[error("cryptographic failure: {0}")]
     Crypto(&'static str),
-    #[error("encrypted frame authentication failed (tampered or corrupted stream)")]
-    AuthenticationFailed,
     #[error("frame length invalid or exceeds limit: {0}")]
     InvalidFrameLength(usize),
     #[error("unsupported frame flag: 0x{0:02x}")]
@@ -57,23 +53,20 @@ pub enum SecureTcpError {
     DecompressionFailed,
     #[error("invalid server endpoint: {0}")]
     InvalidEndpoint(String),
-    #[error("session sequence counter exhausted")]
-    SequenceExhausted,
 }
 
 pub type Result<T> = std::result::Result<T, SecureTcpError>;
 
-/// Persistent Ed25519 server identity used to authenticate every 1-RTT X25519 handshake
-/// without requiring external TLS certificates or domain setup.
+/// Persistent Ed25519 server identity + deterministic self-signed X.509 v3 certificate
+/// powering standard RFC 8446 TLS 1.3 without external CA certificates or domain setup.
 #[derive(Clone)]
 pub struct ServerIdentity {
-    key_pair: Arc<Ed25519KeyPair>,
-    public_key: [u8; 32],
+    acceptor: TlsAcceptor,
     fingerprint_sha256: String,
 }
 
 impl ServerIdentity {
-    /// Load an existing Ed25519 identity key from `path`, or generate and persist a new one.
+    /// Load an existing Ed25519 PKCS#8 identity key from `path`, or generate and persist a new one.
     pub fn load_or_generate(path: &Path) -> Result<Self> {
         if path.exists() {
             let pkcs8 = std::fs::read(path)?;
@@ -108,30 +101,35 @@ impl ServerIdentity {
     fn from_pkcs8(pkcs8: &[u8]) -> Result<Self> {
         let key_pair = Ed25519KeyPair::from_pkcs8(pkcs8)
             .map_err(|_| SecureTcpError::Crypto("parse Ed25519 PKCS#8 server identity"))?;
-        let public_key: [u8; 32] = key_pair
-            .public_key()
-            .as_ref()
-            .try_into()
-            .map_err(|_| SecureTcpError::Crypto("invalid Ed25519 public key length"))?;
-        let fingerprint_sha256 = pubkey_fingerprint_hex(&public_key);
+        let cert_bytes = build_deterministic_ed25519_cert(&key_pair);
+        let fingerprint_sha256 = hex::encode(Sha256::digest(&cert_bytes));
+
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let cert_der = CertificateDer::from(cert_bytes);
+        let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(pkcs8.to_vec()));
+
+        let mut tls_cfg = rustls::ServerConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .map_err(|e| SecureTcpError::Tls(format!("configure TLS 1.3 versions: {e}")))?
+            .with_no_client_auth()
+            .with_single_cert(vec![cert_der], key_der)
+            .map_err(|e| SecureTcpError::Tls(format!("configure server cert: {e}")))?;
+        tls_cfg.alpn_protocols = vec![TLS_ALPN.to_vec()];
+
         Ok(Self {
-            key_pair: Arc::new(key_pair),
-            public_key,
+            acceptor: TlsAcceptor::from(Arc::new(tls_cfg)),
             fingerprint_sha256,
         })
     }
 
-    pub fn public_key_bytes(&self) -> &[u8; 32] {
-        &self.public_key
-    }
-
+    /// SHA-256 hex fingerprint of the server's deterministic X.509 certificate.
     pub fn fingerprint_sha256(&self) -> &str {
         &self.fingerprint_sha256
     }
 }
 
-/// Parsed server connection target (supports `host:port`, `tcp://host:port`, `[::1]:port`,
-/// optional `#<64-hex-sha256>` server public-key pin, and gracefully accepts legacy `ws://.../ws`).
+/// Parsed server connection target (supports `host:port`, `tcp://host:port`, `tls://host:port`,
+/// `[::1]:port`, optional `#<64-hex-sha256>` server cert fingerprint pin, and legacy `ws://.../ws`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServerEndpoint {
     pub host: String,
@@ -151,12 +149,12 @@ impl ServerEndpoint {
                 let fp = frag.trim().to_ascii_lowercase();
                 let decoded = hex::decode(&fp).map_err(|_| {
                     SecureTcpError::InvalidEndpoint(
-                        "服务器公钥指纹格式错误，需为 64 位十六进制 SHA-256".to_string(),
+                        "服务器证书指纹格式错误，需为 64 位十六进制 SHA-256".to_string(),
                     )
                 })?;
                 let pin: [u8; 32] = decoded.try_into().map_err(|_| {
                     SecureTcpError::InvalidEndpoint(
-                        "服务器公钥指纹长度错误，需为 64 位十六进制 SHA-256".to_string(),
+                        "服务器证书指纹长度错误，需为 64 位十六进制 SHA-256".to_string(),
                     )
                 })?;
                 (left.trim(), Some(pin))
@@ -165,7 +163,8 @@ impl ServerEndpoint {
         };
 
         let without_scheme = addr_part
-            .strip_prefix("tcp://")
+            .strip_prefix("tls://")
+            .or_else(|| addr_part.strip_prefix("tcp://"))
             .or_else(|| addr_part.strip_prefix("cpt://"))
             .or_else(|| addr_part.strip_prefix("ws://"))
             .or_else(|| addr_part.strip_prefix("wss://"))
@@ -173,11 +172,7 @@ impl ServerEndpoint {
             .or_else(|| addr_part.strip_prefix("https://"))
             .unwrap_or(addr_part);
 
-        let authority = without_scheme
-            .split('/')
-            .next()
-            .unwrap_or("")
-            .trim();
+        let authority = without_scheme.split('/').next().unwrap_or("").trim();
         if authority.is_empty() {
             return Err(SecureTcpError::InvalidEndpoint(format!("无效地址: {raw}")));
         }
@@ -200,7 +195,6 @@ impl ServerEndpoint {
             (ipv6_host.to_string(), port)
         } else if let Some((h, port_str)) = authority.rsplit_once(':') {
             if h.contains(':') {
-                // Bare IPv6 address without brackets or port.
                 (authority.to_string(), DEFAULT_TCP_PORT)
             } else {
                 let port = port_str.parse::<u16>().map_err(|_| {
@@ -226,23 +220,28 @@ impl ServerEndpoint {
     pub fn host_port(&self) -> (&str, u16) {
         (&self.host, self.port)
     }
+
+    fn tls_server_name(&self) -> ServerName<'static> {
+        if self.host.parse::<IpAddr>().is_err() {
+            if let Ok(name) = ServerName::try_from(self.host.clone()) {
+                return name;
+            }
+        }
+        ServerName::try_from(DEFAULT_SNI_HOST.to_string()).expect("valid default SNI host")
+    }
 }
 
-/// Encrypted full-duplex reader half of a `CPT1` session.
+/// Full-duplex reader half of a standard TLS 1.3 encrypted binary TCP session.
 pub struct SecureTcpReader {
-    stream: OwnedReadHalf,
-    key: LessSafeKey,
-    seq: u64,
+    stream: ReadHalf<TlsStream<TcpStream>>,
 }
 
-/// Encrypted full-duplex writer half of a `CPT1` session.
+/// Full-duplex writer half of a standard TLS 1.3 encrypted binary TCP session.
 pub struct SecureTcpWriter {
-    stream: OwnedWriteHalf,
-    key: LessSafeKey,
-    seq: u64,
+    stream: WriteHalf<TlsStream<TcpStream>>,
 }
 
-/// Paired encrypted TCP connection with authenticated server public-key fingerprint.
+/// Paired standard TLS 1.3 connection with authenticated server certificate SHA-256 fingerprint.
 pub struct SecureTcpConnection {
     pub reader: SecureTcpReader,
     pub writer: SecureTcpWriter,
@@ -250,165 +249,96 @@ pub struct SecureTcpConnection {
 }
 
 impl SecureTcpConnection {
-    /// Connect to a server endpoint, disable Nagle (`TCP_NODELAY`), and complete the 1-RTT
-    /// X25519 + Ed25519 handshake to establish ChaCha20-Poly1305 bidirectional encryption.
+    /// Connect to a server endpoint, disable Nagle (`TCP_NODELAY`), and complete a standard
+    /// RFC 8446 TLS 1.3 handshake (with optional SHA-256 certificate fingerprint pinning).
     pub async fn connect_client(endpoint_str: &str) -> Result<Self> {
         let endpoint = ServerEndpoint::parse(endpoint_str)?;
         let stream = tokio::time::timeout(
-            HANDSHAKE_TIMEOUT,
+            CONNECT_TIMEOUT,
             TcpStream::connect(endpoint.host_port()),
         )
         .await
-        .map_err(|_| SecureTcpError::HandshakeTimeout)??;
-        Self::handshake_client(stream, endpoint.pinned_pubkey_sha256).await
+        .map_err(|_| SecureTcpError::ConnectTimeout)??;
+        let sni = endpoint.tls_server_name();
+        Self::handshake_client(stream, sni, endpoint.pinned_pubkey_sha256).await
     }
 
-    /// Perform the client side of the 1-RTT `CPT1` handshake over an established `TcpStream`.
+    /// Perform the client side of a standard TLS 1.3 handshake over an established `TcpStream`.
     pub async fn handshake_client(
-        mut stream: TcpStream,
-        pinned_pubkey_sha256: Option<[u8; 32]>,
+        stream: TcpStream,
+        server_name: ServerName<'static>,
+        pinned_cert_sha256: Option<[u8; 32]>,
     ) -> Result<Self> {
         let _ = stream.set_nodelay(true);
-        tokio::time::timeout(HANDSHAKE_TIMEOUT, async move {
-            let rng = SystemRandom::new();
-            let client_priv = EphemeralPrivateKey::generate(&X25519, &rng)
-                .map_err(|_| SecureTcpError::Crypto("generate client X25519 key"))?;
-            let client_pub_bytes: [u8; 32] = client_priv
-                .compute_public_key()
-                .map_err(|_| SecureTcpError::Crypto("compute client X25519 pubkey"))?
-                .as_ref()
-                .try_into()
-                .map_err(|_| SecureTcpError::Crypto("invalid client pubkey length"))?;
-            let mut client_nonce = [0u8; 16];
-            rng.fill(&mut client_nonce)
-                .map_err(|_| SecureTcpError::Crypto("generate client nonce"))?;
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let observed_fp: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let mismatch: Arc<Mutex<Option<(String, String)>>> = Arc::new(Mutex::new(None));
 
-            let mut client_hello = [0u8; CLIENT_HELLO_LEN];
-            client_hello[0..4].copy_from_slice(HANDSHAKE_MAGIC);
-            client_hello[4..36].copy_from_slice(&client_pub_bytes);
-            client_hello[36..52].copy_from_slice(&client_nonce);
-            stream.write_all(&client_hello).await?;
+        let verifier = Arc::new(ChatServerCertVerifier {
+            expected_sha256: pinned_cert_sha256.map(hex::encode),
+            observed_fp: observed_fp.clone(),
+            mismatch: mismatch.clone(),
+            provider: provider.clone(),
+        });
 
-            let mut server_hello = [0u8; SERVER_HELLO_LEN];
-            stream.read_exact(&mut server_hello).await?;
-            if &server_hello[0..4] != HANDSHAKE_MAGIC {
-                return Err(SecureTcpError::InvalidProtocolMagic);
-            }
+        let mut tls_cfg = rustls::ClientConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .map_err(|e| SecureTcpError::Tls(format!("configure TLS 1.3 client versions: {e}")))?
+            .dangerous()
+            .with_custom_certificate_verifier(verifier)
+            .with_no_client_auth();
+        tls_cfg.alpn_protocols = vec![TLS_ALPN.to_vec()];
 
-            let server_eph_pub: [u8; 32] = server_hello[4..36].try_into().unwrap();
-            let server_nonce: [u8; 16] = server_hello[36..52].try_into().unwrap();
-            let server_static_pub: [u8; 32] = server_hello[52..84].try_into().unwrap();
-            let server_sig = &server_hello[84..148];
-
-            let actual_fp_bytes = pubkey_fingerprint_bytes(&server_static_pub);
-            let actual_fp_hex = hex::encode(actual_fp_bytes);
-            if let Some(expected_fp) = pinned_pubkey_sha256 {
-                if actual_fp_bytes != expected_fp {
-                    return Err(SecureTcpError::FingerprintMismatch {
-                        expected: hex::encode(expected_fp),
-                        actual: actual_fp_hex,
-                    });
-                }
-            }
-
-            let transcript = compute_transcript(
-                &client_pub_bytes,
-                &client_nonce,
-                &server_eph_pub,
-                &server_nonce,
-                &server_static_pub,
-            );
-            SigPublicKey::new(&ED25519, &server_static_pub)
-                .verify(&transcript, server_sig)
-                .map_err(|_| SecureTcpError::InvalidServerSignature)?;
-
-            let (c2s_key, s2c_key) = agree_and_derive_keys(client_priv, &server_eph_pub, &transcript)?;
-            let (read_half, write_half) = stream.into_split();
-            Ok(Self {
-                reader: SecureTcpReader {
-                    stream: read_half,
-                    key: s2c_key,
-                    seq: 0,
-                },
-                writer: SecureTcpWriter {
-                    stream: write_half,
-                    key: c2s_key,
-                    seq: 0,
-                },
-                server_fingerprint_sha256: actual_fp_hex,
-            })
-        })
+        let connector = TlsConnector::from(Arc::new(tls_cfg));
+        let tls_stream = match tokio::time::timeout(
+            HANDSHAKE_TIMEOUT,
+            connector.connect(server_name, stream),
+        )
         .await
-        .map_err(|_| SecureTcpError::HandshakeTimeout)?
+        {
+            Ok(Ok(s)) => s,
+            Ok(Err(e)) => {
+                if let Some((expected, actual)) = mismatch.lock().unwrap().take() {
+                    return Err(SecureTcpError::FingerprintMismatch { expected, actual });
+                }
+                return Err(SecureTcpError::Tls(e.to_string()));
+            }
+            Err(_) => return Err(SecureTcpError::HandshakeTimeout),
+        };
+
+        let server_fingerprint_sha256 = observed_fp
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or_default();
+        let (read_half, write_half) = tokio::io::split(TlsStream::Client(tls_stream));
+        Ok(Self {
+            reader: SecureTcpReader { stream: read_half },
+            writer: SecureTcpWriter { stream: write_half },
+            server_fingerprint_sha256,
+        })
     }
 
-    /// Perform the server side of the 1-RTT `CPT1` handshake over an accepted `TcpStream`.
-    pub async fn accept_server(mut stream: TcpStream, identity: &ServerIdentity) -> Result<Self> {
+    /// Perform the server side of a standard TLS 1.3 handshake over an accepted `TcpStream`.
+    pub async fn accept_server(stream: TcpStream, identity: &ServerIdentity) -> Result<Self> {
         let _ = stream.set_nodelay(true);
-        tokio::time::timeout(HANDSHAKE_TIMEOUT, async move {
-            let mut client_hello = [0u8; CLIENT_HELLO_LEN];
-            stream.read_exact(&mut client_hello).await?;
-            if &client_hello[0..4] != HANDSHAKE_MAGIC {
-                return Err(SecureTcpError::InvalidProtocolMagic);
-            }
+        let tls_stream = tokio::time::timeout(HANDSHAKE_TIMEOUT, identity.acceptor.accept(stream))
+            .await
+            .map_err(|_| SecureTcpError::HandshakeTimeout)?
+            .map_err(|e| SecureTcpError::Tls(e.to_string()))?;
 
-            let client_eph_pub: [u8; 32] = client_hello[4..36].try_into().unwrap();
-            let client_nonce: [u8; 16] = client_hello[36..52].try_into().unwrap();
-
-            let rng = SystemRandom::new();
-            let server_priv = EphemeralPrivateKey::generate(&X25519, &rng)
-                .map_err(|_| SecureTcpError::Crypto("generate server X25519 key"))?;
-            let server_eph_pub: [u8; 32] = server_priv
-                .compute_public_key()
-                .map_err(|_| SecureTcpError::Crypto("compute server X25519 pubkey"))?
-                .as_ref()
-                .try_into()
-                .map_err(|_| SecureTcpError::Crypto("invalid server pubkey length"))?;
-            let mut server_nonce = [0u8; 16];
-            rng.fill(&mut server_nonce)
-                .map_err(|_| SecureTcpError::Crypto("generate server nonce"))?;
-
-            let transcript = compute_transcript(
-                &client_eph_pub,
-                &client_nonce,
-                &server_eph_pub,
-                &server_nonce,
-                identity.public_key_bytes(),
-            );
-            let signature = identity.key_pair.sign(&transcript);
-
-            let mut server_hello = [0u8; SERVER_HELLO_LEN];
-            server_hello[0..4].copy_from_slice(HANDSHAKE_MAGIC);
-            server_hello[4..36].copy_from_slice(&server_eph_pub);
-            server_hello[36..52].copy_from_slice(&server_nonce);
-            server_hello[52..84].copy_from_slice(identity.public_key_bytes());
-            server_hello[84..148].copy_from_slice(signature.as_ref());
-            stream.write_all(&server_hello).await?;
-
-            let (c2s_key, s2c_key) = agree_and_derive_keys(server_priv, &client_eph_pub, &transcript)?;
-            let (read_half, write_half) = stream.into_split();
-            Ok(Self {
-                reader: SecureTcpReader {
-                    stream: read_half,
-                    key: c2s_key,
-                    seq: 0,
-                },
-                writer: SecureTcpWriter {
-                    stream: write_half,
-                    key: s2c_key,
-                    seq: 0,
-                },
-                server_fingerprint_sha256: identity.fingerprint_sha256().to_string(),
-            })
+        let (read_half, write_half) = tokio::io::split(TlsStream::Server(tls_stream));
+        Ok(Self {
+            reader: SecureTcpReader { stream: read_half },
+            writer: SecureTcpWriter { stream: write_half },
+            server_fingerprint_sha256: identity.fingerprint_sha256().to_string(),
         })
-        .await
-        .map_err(|_| SecureTcpError::HandshakeTimeout)?
     }
 }
 
 impl SecureTcpWriter {
-    /// Encode, optionally deflate-compress (when >= 256B and beneficial), authenticate + encrypt
-    /// with ChaCha20-Poly1305, and write as a single contiguous TCP frame.
+    /// Encode as compact binary, optionally deflate-compress (>= 256B when smaller),
+    /// and send immediately over the TLS 1.3 encrypted stream.
     pub async fn send_packet<P: BinaryPacket>(&mut self, pkt: &P) -> Result<()> {
         let raw = pkt.encode_binary();
         let compressed;
@@ -423,37 +353,20 @@ impl SecureTcpWriter {
             (FLAG_RAW, &raw)
         };
 
-        let ciphertext_len = 1usize
+        let body_len = 1usize
             .checked_add(payload.len())
-            .and_then(|v| v.checked_add(AEAD_TAG_LEN))
             .ok_or(SecureTcpError::InvalidFrameLength(usize::MAX))?;
-        if ciphertext_len > MAX_FRAME_CIPHERTEXT_LEN {
-            return Err(SecureTcpError::InvalidFrameLength(ciphertext_len));
+        if body_len > MAX_FRAME_LEN {
+            return Err(SecureTcpError::InvalidFrameLength(body_len));
         }
 
-        let seq = self.seq;
-        self.seq = self
-            .seq
-            .checked_add(1)
-            .ok_or(SecureTcpError::SequenceExhausted)?;
-
-        let len_be = (ciphertext_len as u32).to_be_bytes();
-        let mut frame = Vec::with_capacity(4 + ciphertext_len);
-        frame.extend_from_slice(&len_be);
+        let mut frame = Vec::with_capacity(4 + body_len);
+        frame.extend_from_slice(&(body_len as u32).to_be_bytes());
         frame.push(flag);
         frame.extend_from_slice(payload);
 
-        let tag = self
-            .key
-            .seal_in_place_separate_tag(
-                make_nonce(seq),
-                Aad::from(&len_be),
-                &mut frame[4..],
-            )
-            .map_err(|_| SecureTcpError::Crypto("ChaCha20-Poly1305 seal"))?;
-        frame.extend_from_slice(tag.as_ref());
-
         self.stream.write_all(&frame).await?;
+        self.stream.flush().await?;
         Ok(())
     }
 
@@ -463,8 +376,8 @@ impl SecureTcpWriter {
 }
 
 impl SecureTcpReader {
-    /// Read, decrypt + verify ChaCha20-Poly1305, decompress if flagged, and decode the next packet.
-    /// Returns `Ok(None)` when the peer closes the connection cleanly on a frame boundary.
+    /// Read, decompress if flagged, and decode the next compact binary packet from the TLS 1.3 stream.
+    /// Returns `Ok(None)` when the peer closes cleanly on a frame boundary.
     pub async fn recv_packet<P: BinaryPacket>(&mut self) -> Result<Option<P>> {
         let mut len_be = [0u8; 4];
         let n = self.stream.read(&mut len_be[..1]).await?;
@@ -473,27 +386,16 @@ impl SecureTcpReader {
         }
         self.stream.read_exact(&mut len_be[1..]).await?;
 
-        let ciphertext_len = u32::from_be_bytes(len_be) as usize;
-        if ciphertext_len < 1 + AEAD_TAG_LEN || ciphertext_len > MAX_FRAME_CIPHERTEXT_LEN {
-            return Err(SecureTcpError::InvalidFrameLength(ciphertext_len));
+        let body_len = u32::from_be_bytes(len_be) as usize;
+        if body_len == 0 || body_len > MAX_FRAME_LEN {
+            return Err(SecureTcpError::InvalidFrameLength(body_len));
         }
 
-        let mut buf = vec![0u8; ciphertext_len];
+        let mut buf = vec![0u8; body_len];
         self.stream.read_exact(&mut buf).await?;
 
-        let seq = self.seq;
-        self.seq = self
-            .seq
-            .checked_add(1)
-            .ok_or(SecureTcpError::SequenceExhausted)?;
-
-        let plaintext = self
-            .key
-            .open_in_place(make_nonce(seq), Aad::from(&len_be), &mut buf)
-            .map_err(|_| SecureTcpError::AuthenticationFailed)?;
-
-        let flag = plaintext[0];
-        let body = &plaintext[1..];
+        let flag = buf[0];
+        let body = &buf[1..];
         let pkt = match flag {
             FLAG_RAW => P::decode_binary(body)?,
             FLAG_DEFLATE => {
@@ -509,81 +411,211 @@ impl SecureTcpReader {
 }
 
 // ---------------------------------------------------------------------------
-// Internal cryptographic helpers
+// Custom rustls ServerCertVerifier (enforces TLS 1.3 key proof + optional SHA-256 pin)
 // ---------------------------------------------------------------------------
 
-struct KeyLen32;
+struct ChatServerCertVerifier {
+    expected_sha256: Option<String>,
+    observed_fp: Arc<Mutex<Option<String>>>,
+    mismatch: Arc<Mutex<Option<(String, String)>>>,
+    provider: Arc<CryptoProvider>,
+}
 
-impl KeyType for KeyLen32 {
-    fn len(&self) -> usize {
-        32
+impl fmt::Debug for ChatServerCertVerifier {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ChatServerCertVerifier")
+            .field("pinned", &self.expected_sha256.is_some())
+            .finish()
     }
 }
 
-fn make_nonce(seq: u64) -> Nonce {
-    let mut raw = [0u8; 12];
-    raw[4..12].copy_from_slice(&seq.to_be_bytes());
-    Nonce::assume_unique_for_key(raw)
+impl ServerCertVerifier for ChatServerCertVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> std::result::Result<ServerCertVerified, TlsError> {
+        let actual = hex::encode(Sha256::digest(end_entity.as_ref()));
+        *self.observed_fp.lock().unwrap() = Some(actual.clone());
+        if let Some(expected) = self.expected_sha256.as_ref() {
+            if &actual != expected {
+                *self.mismatch.lock().unwrap() = Some((expected.clone(), actual));
+                return Err(TlsError::InvalidCertificate(CertificateError::UnknownIssuer));
+            }
+        }
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, TlsError> {
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, TlsError> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.provider
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
 }
 
-fn pubkey_fingerprint_bytes(pubkey: &[u8; 32]) -> [u8; 32] {
-    let mut h = Sha256::new();
-    h.update(pubkey);
-    h.finalize().into()
+// ---------------------------------------------------------------------------
+// Deterministic RFC 5280 / RFC 8410 DER self-signed Ed25519 X.509 v3 cert
+// (same Ed25519 private key => byte-identical cert & stable SHA-256 across restarts!)
+// ---------------------------------------------------------------------------
+
+fn build_deterministic_ed25519_cert(key_pair: &Ed25519KeyPair) -> Vec<u8> {
+    // OID 1.3.101.112 (id-Ed25519)
+    let ed25519_alg_id = der_sequence(&der_oid(&[0x2B, 0x65, 0x70]));
+
+    // Version: [0] EXPLICIT INTEGER 2 (X.509 v3)
+    let version = der_explicit(0, &der_integer(&[0x02]));
+
+    // Deterministic positive 8-byte serial derived from SHA-256(public_key).
+    let pub_hash = Sha256::digest(key_pair.public_key().as_ref());
+    let mut serial_bytes = [0u8; 8];
+    serial_bytes.copy_from_slice(&pub_hash[..8]);
+    serial_bytes[0] &= 0x7F;
+    if serial_bytes[0] == 0 {
+        serial_bytes[0] = 1;
+    }
+    let serial = der_integer(&serial_bytes);
+
+    // Subject & Issuer: CN=chat-p2p.local
+    let cn_attr = der_sequence(&concat_slices(&[
+        &der_oid(&[0x55, 0x04, 0x03]),
+        &der_utf8_string(DEFAULT_SNI_HOST),
+    ]));
+    let name = der_sequence(&der_set(&cn_attr));
+
+    // Validity: 2025-01-01 to 2045-01-01 (UTCTime)
+    let validity = der_sequence(&concat_slices(&[
+        &der_utc_time("250101000000Z"),
+        &der_utc_time("450101000000Z"),
+    ]));
+
+    let spki = der_sequence(&concat_slices(&[
+        &ed25519_alg_id,
+        &der_bit_string(key_pair.public_key().as_ref()),
+    ]));
+
+    // SubjectAlternativeName: DNS:chat-p2p.local
+    let san_dns = der_tlv(0x82, DEFAULT_SNI_HOST.as_bytes());
+    let san_seq = der_sequence(&san_dns);
+    let san_ext = der_sequence(&concat_slices(&[
+        &der_oid(&[0x55, 0x1D, 0x11]),
+        &der_octet_string(&san_seq),
+    ]));
+    let extensions = der_explicit(3, &der_sequence(&san_ext));
+
+    let tbs = der_sequence(&concat_slices(&[
+        &version,
+        &serial,
+        &ed25519_alg_id,
+        &name,
+        &validity,
+        &name,
+        &spki,
+        &extensions,
+    ]));
+
+    let signature = key_pair.sign(&tbs);
+    der_sequence(&concat_slices(&[
+        &tbs,
+        &ed25519_alg_id,
+        &der_bit_string(signature.as_ref()),
+    ]))
 }
 
-fn pubkey_fingerprint_hex(pubkey: &[u8; 32]) -> String {
-    hex::encode(pubkey_fingerprint_bytes(pubkey))
+fn concat_slices(slices: &[&[u8]]) -> Vec<u8> {
+    let total: usize = slices.iter().map(|s| s.len()).sum();
+    let mut out = Vec::with_capacity(total);
+    for s in slices {
+        out.extend_from_slice(s);
+    }
+    out
 }
 
-fn compute_transcript(
-    client_eph_pub: &[u8; 32],
-    client_nonce: &[u8; 16],
-    server_eph_pub: &[u8; 32],
-    server_nonce: &[u8; 16],
-    server_static_pub: &[u8; 32],
-) -> [u8; 32] {
-    let mut hasher = Sha256::new();
-    hasher.update(TRANSCRIPT_DOMAIN);
-    hasher.update(client_eph_pub);
-    hasher.update(client_nonce);
-    hasher.update(server_eph_pub);
-    hasher.update(server_nonce);
-    hasher.update(server_static_pub);
-    hasher.finalize().into()
+fn der_tlv(tag: u8, value: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(1 + 4 + value.len());
+    out.push(tag);
+    let len = value.len();
+    if len < 0x80 {
+        out.push(len as u8);
+    } else if len <= 0xFF {
+        out.push(0x81);
+        out.push(len as u8);
+    } else {
+        out.push(0x82);
+        out.push((len >> 8) as u8);
+        out.push((len & 0xFF) as u8);
+    }
+    out.extend_from_slice(value);
+    out
 }
 
-fn agree_and_derive_keys(
-    my_priv: EphemeralPrivateKey,
-    peer_pub: &[u8; 32],
-    transcript: &[u8; 32],
-) -> Result<(LessSafeKey, LessSafeKey)> {
-    let peer_key = UnparsedPublicKey::new(&X25519, peer_pub);
-    agree_ephemeral(my_priv, &peer_key, |shared_secret| {
-        let salt = Salt::new(HKDF_SHA256, transcript);
-        let prk = salt.extract(shared_secret);
+fn der_sequence(inner: &[u8]) -> Vec<u8> {
+    der_tlv(0x30, inner)
+}
 
-        let mut c2s_bytes = [0u8; 32];
-        prk.expand(&[INFO_C2S], KeyLen32)
-            .map_err(|_| SecureTcpError::Crypto("HKDF expand c2s"))?
-            .fill(&mut c2s_bytes)
-            .map_err(|_| SecureTcpError::Crypto("HKDF fill c2s"))?;
+fn der_set(inner: &[u8]) -> Vec<u8> {
+    der_tlv(0x31, inner)
+}
 
-        let mut s2c_bytes = [0u8; 32];
-        prk.expand(&[INFO_S2C], KeyLen32)
-            .map_err(|_| SecureTcpError::Crypto("HKDF expand s2c"))?
-            .fill(&mut s2c_bytes)
-            .map_err(|_| SecureTcpError::Crypto("HKDF fill s2c"))?;
+fn der_oid(encoded: &[u8]) -> Vec<u8> {
+    der_tlv(0x06, encoded)
+}
 
-        let c2s_key = UnboundKey::new(&CHACHA20_POLY1305, &c2s_bytes)
-            .map(LessSafeKey::new)
-            .map_err(|_| SecureTcpError::Crypto("init c2s ChaCha20-Poly1305 key"))?;
-        let s2c_key = UnboundKey::new(&CHACHA20_POLY1305, &s2c_bytes)
-            .map(LessSafeKey::new)
-            .map_err(|_| SecureTcpError::Crypto("init s2c ChaCha20-Poly1305 key"))?;
-        Ok((c2s_key, s2c_key))
-    })
-    .map_err(|_| SecureTcpError::Crypto("X25519 key agreement"))?
+fn der_integer(bytes: &[u8]) -> Vec<u8> {
+    der_tlv(0x02, bytes)
+}
+
+fn der_utf8_string(s: &str) -> Vec<u8> {
+    der_tlv(0x0C, s.as_bytes())
+}
+
+fn der_utc_time(s: &str) -> Vec<u8> {
+    der_tlv(0x17, s.as_bytes())
+}
+
+fn der_octet_string(bytes: &[u8]) -> Vec<u8> {
+    der_tlv(0x04, bytes)
+}
+
+fn der_bit_string(bytes: &[u8]) -> Vec<u8> {
+    let mut inner = Vec::with_capacity(1 + bytes.len());
+    inner.push(0x00);
+    inner.extend_from_slice(bytes);
+    der_tlv(0x03, &inner)
+}
+
+fn der_explicit(tag_num: u8, inner: &[u8]) -> Vec<u8> {
+    der_tlv(0xA0 | tag_num, inner)
 }
 
 #[cfg(test)]
@@ -605,7 +637,7 @@ mod tests {
         assert_eq!(e2.host, "chat.example.com");
         assert_eq!(e2.port, 9100);
 
-        let e3 = ServerEndpoint::parse("tcp://[::1]:9005").unwrap();
+        let e3 = ServerEndpoint::parse("tls://[::1]:9005").unwrap();
         assert_eq!(e3.host, "::1");
         assert_eq!(e3.port, 9005);
 
@@ -620,13 +652,23 @@ mod tests {
         assert_eq!(e5.pinned_pubkey_sha256, Some([0xab; 32]));
     }
 
+    #[test]
+    fn persisted_server_identity_produces_stable_tls_cert_fingerprint() {
+        let tmp = std::env::temp_dir().join(format!("chat_tls_id_{}", Uuid::new_v4()));
+        let key_path = tmp.join("server.identity.pkcs8");
+        let id1 = ServerIdentity::load_or_generate(&key_path).unwrap();
+        let id2 = ServerIdentity::load_or_generate(&key_path).unwrap();
+        assert_eq!(id1.fingerprint_sha256(), id2.fingerprint_sha256());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
     #[tokio::test]
-    async fn encrypted_tcp_handshake_compression_pinning_and_tamper_rejection() {
+    async fn tls13_handshake_compression_pinning_and_invalid_client_rejection() {
         let identity = ServerIdentity::generate_ephemeral().unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
 
-        // 1. Valid connection with exact server fingerprint pin + small & large compressed packets.
+        // 1. Valid TLS 1.3 connection with exact cert fingerprint pin + small & large compressed packets.
         let id_srv = identity.clone();
         let server_task = tokio::spawn(async move {
             let (sock, _) = listener.accept().await.unwrap();
@@ -638,14 +680,13 @@ mod tests {
             assert!(matches!(pkt1, ClientPacket::Ping));
             conn.writer.send_packet(&ServerPacket::Pong).await.unwrap();
 
-            // Send a large repetitive HistoryLoaded packet to trigger automatic deflate compression.
             let peer_id = Uuid::new_v4().to_string();
             let msgs: Vec<ChatMessage> = (0..40)
                 .map(|i| ChatMessage {
                     id: Uuid::new_v4().to_string(),
                     from_user_id: peer_id.clone(),
                     to_user_id: peer_id.clone(),
-                    content: format!("这是第 {i} 条用于验证加密二进制TCP自动压缩的测试消息内容。"),
+                    content: format!("这是第 {i} 条用于验证 TLS 1.3 二进制自动压缩的测试消息。"),
                     created_at_ms: 1_798_505_000_000 + i,
                 })
                 .collect();
@@ -690,32 +731,22 @@ mod tests {
         let err = SecureTcpConnection::connect_client(&wrong_pin)
             .await
             .err()
-            .expect("wrong server fingerprint pin must fail");
+            .expect("wrong server certificate fingerprint pin must fail");
         assert!(matches!(err, SecureTcpError::FingerprintMismatch { .. }));
         let listener = srv2.await.unwrap();
 
-        // 3. Corrupted / tampered ciphertext MUST fail AEAD authentication!
+        // 3. Plaintext / non-TLS garbage MUST fail TLS handshake on server!
         let id_srv3 = identity.clone();
         let srv3 = tokio::spawn(async move {
             let (sock, _) = listener.accept().await.unwrap();
-            let mut conn = SecureTcpConnection::accept_server(sock, &id_srv3)
-                .await
-                .unwrap();
-            let res = conn.reader.recv_packet::<ClientPacket>().await;
-            assert!(
-                matches!(res, Err(SecureTcpError::AuthenticationFailed)),
-                "expected AuthenticationFailed, got {res:?}"
-            );
+            let res = SecureTcpConnection::accept_server(sock, &id_srv3).await;
+            assert!(res.is_err(), "non-TLS client must be rejected");
         });
-
-        let mut client3 = SecureTcpConnection::connect_client(&addr.to_string())
+        let mut raw = TcpStream::connect(addr).await.unwrap();
+        raw.write_all(b"GET / HTTP/1.1\r\nHost: test\r\n\r\n")
             .await
             .unwrap();
-        // Write a forged encrypted frame (valid length, bogus ciphertext/tag).
-        let mut forged = Vec::new();
-        forged.extend_from_slice(&(20u32).to_be_bytes());
-        forged.extend_from_slice(&[0x55u8; 20]);
-        client3.writer.stream.write_all(&forged).await.unwrap();
+        let _ = raw.shutdown().await;
         srv3.await.unwrap();
     }
 }

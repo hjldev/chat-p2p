@@ -61,7 +61,7 @@ async fn main() -> Result<()> {
     let server = chat_server::start_server(args.addr, args.stun_addr, &args.db).await?;
 
     tracing::info!(
-        "服务器启动成功！加密二进制 TCP: {} (公钥指纹: {}) | P2P STUN UDP: {} (辅端口: {:?})",
+        "服务器启动成功！TLS 1.3 加密二进制 TCP: {} (证书指纹: {}) | P2P STUN UDP: {} (辅端口: {:?})",
         server.tcp_addr,
         server.server_fingerprint_sha256,
         server.stun_addr,

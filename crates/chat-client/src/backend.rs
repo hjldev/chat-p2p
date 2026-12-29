@@ -271,7 +271,7 @@ async fn run_backend(
                         *current_server_host.lock().await = extract_host(&server_url);
                         ws_gen += 1;
                         match tokio::time::timeout(
-                            Duration::from_secs(5),
+                            Duration::from_secs(12),
                             connect_secure_tcp(&server_url, ws_gen, ws_in_tx.clone()),
                         )
                         .await
@@ -310,7 +310,7 @@ async fn run_backend(
                         *current_server_host.lock().await = extract_host(&server_url);
                         ws_gen += 1;
                         match tokio::time::timeout(
-                            Duration::from_secs(5),
+                            Duration::from_secs(12),
                             connect_secure_tcp(&server_url, ws_gen, ws_in_tx.clone()),
                         )
                         .await
@@ -739,7 +739,7 @@ async fn run_backend(
                     creds.server_url
                 );
                 match tokio::time::timeout(
-                    Duration::from_secs(5),
+                    Duration::from_secs(12),
                     connect_secure_tcp(&creds.server_url, ws_gen, ws_in_tx.clone()),
                 )
                 .await

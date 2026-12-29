@@ -71,7 +71,7 @@ pub async fn start_server(
     let listener = TcpListener::bind(tcp_bind).await?;
     let tcp_addr = listener.local_addr()?;
     tracing::info!(
-        "Encrypted binary TCP server listening on {} (Ed25519 SHA-256: {})",
+        "TLS 1.3 binary TCP server listening on {} (Cert SHA-256: {})",
         tcp_addr,
         server_fingerprint_sha256
     );
