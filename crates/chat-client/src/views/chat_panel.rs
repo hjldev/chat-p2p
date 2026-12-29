@@ -33,6 +33,7 @@ pub fn render_chat_panel(
         .cloned()
         .unwrap_or(PeerP2pStatus::Unknown);
     let is_punching = matches!(p2p_status, PeerP2pStatus::Punching(_));
+    let is_sending = app.state.is_sending_to(&peer_id);
     let timeline = app.state.merged_timeline(&peer_id);
     let nat_blocked = app.state.simulate_nat_block;
 
@@ -183,14 +184,23 @@ pub fn render_chat_panel(
                         .child(
                             div()
                                 .text_size(px(11.0))
-                                .text_color(colors::c(colors::TEXT_MUTED))
-                                .child("Enter 发送，Shift + Enter 换行"),
+                                .text_color(if is_sending {
+                                    colors::c(colors::WECHAT_GREEN)
+                                } else {
+                                    colors::c(colors::TEXT_MUTED)
+                                })
+                                .child(if is_sending {
+                                    "消息发送中，等待服务器确认..."
+                                } else {
+                                    "Enter 发送，Shift + Enter 换行"
+                                }),
                         )
                         .child(
                             Button::new("btn-send-text")
                                 .custom(send_btn_style)
                                 .small()
-                                .label("发送(S)")
+                                .loading(is_sending)
+                                .label(if is_sending { "发送中..." } else { "发送(S)" })
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.send_current_text(window, cx);
                                 })),

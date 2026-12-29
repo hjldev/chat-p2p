@@ -156,6 +156,8 @@ pub struct ClientState {
 
     /// Server-routed text chat history per friend (`peer_user_id -> Vec<ChatMessage>`).
     pub messages_by_peer: HashMap<String, Vec<ChatMessage>>,
+    /// In-flight outgoing text messages awaiting server echo (`client_msg_id -> (peer_user_id, content)`).
+    pub pending_text_sends: HashMap<String, (String, String)>,
     /// Direct P2P file transfers per friend (`peer_user_id -> Vec<FileTransferItem>`).
     pub transfers_by_peer: HashMap<String, Vec<FileTransferItem>>,
     /// Local system notices (e.g. P2P hole-punch success/fallback notice) per friend.
@@ -207,6 +209,7 @@ impl Default for ClientState {
             search_results: Vec::new(),
             search_executed: false,
             messages_by_peer: HashMap::new(),
+            pending_text_sends: HashMap::new(),
             transfers_by_peer: HashMap::new(),
             notices_by_peer: HashMap::new(),
             p2p_status_by_peer: HashMap::new(),
@@ -228,6 +231,12 @@ impl Default for ClientState {
 }
 
 impl ClientState {
+    pub fn is_sending_to(&self, peer_id: &str) -> bool {
+        self.pending_text_sends
+            .values()
+            .any(|(pid, _)| pid == peer_id)
+    }
+
     pub fn total_unread(&self) -> u32 {
         self.conversations.iter().map(|c| c.unread_count).sum()
     }

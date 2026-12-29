@@ -53,6 +53,7 @@ pub enum BackendCommand {
         peer_user_id: String,
     },
     SendTextMessage {
+        client_msg_id: String,
         to_user_id: String,
         content: String,
     },
@@ -115,7 +116,15 @@ pub enum UiEvent {
         peer_user_id: String,
         messages: Vec<ChatMessage>,
     },
-    MessageDelivered(ChatMessage),
+    MessageDelivered {
+        client_msg_id: Option<String>,
+        message: ChatMessage,
+    },
+    TextSendFailed {
+        client_msg_id: String,
+        peer_user_id: String,
+        reason: String,
+    },
     StunUpdated {
         local_addr: SocketAddr,
         reflexive_addr: Option<SocketAddr>,
@@ -458,16 +467,29 @@ async fn run_backend(
                     BackendCommand::MarkRead { peer_user_id } => {
                         send_ws(&active_ws, ClientPacket::MarkRead { peer_user_id });
                     }
-                    BackendCommand::SendTextMessage { to_user_id, content } => {
-                        let _ = send_ws_or_warn(
-                            &active_ws,
-                            ClientPacket::SendTextMessage {
-                                client_msg_id: Uuid::new_v4().to_string(),
-                                to_user_id,
-                                content,
-                            },
-                            &ui_tx,
-                        );
+                    BackendCommand::SendTextMessage {
+                        client_msg_id,
+                        to_user_id,
+                        content,
+                    } => {
+                        let sent = active_ws
+                            .as_ref()
+                            .is_some_and(|ws| {
+                                ws.out_tx
+                                    .send(ClientPacket::SendTextMessage {
+                                        client_msg_id: client_msg_id.clone(),
+                                        to_user_id: to_user_id.clone(),
+                                        content,
+                                    })
+                                    .is_ok()
+                            });
+                        if !sent {
+                            let _ = ui_tx.unbounded_send(UiEvent::TextSendFailed {
+                                client_msg_id,
+                                peer_user_id: to_user_id,
+                                reason: "当前与服务器断开，正在自动重连，请稍候...".to_string(),
+                            });
+                        }
                     }
                     BackendCommand::SetSimulateNatBlock { blocked } => {
                         p2p.set_simulate_nat_block(blocked);
@@ -958,8 +980,14 @@ async fn handle_server_packet(
                 messages,
             });
         }
-        ServerPacket::MessageDelivered { message, .. } => {
-            let _ = ui_tx.unbounded_send(UiEvent::MessageDelivered(message));
+        ServerPacket::MessageDelivered {
+            client_msg_id,
+            message,
+        } => {
+            let _ = ui_tx.unbounded_send(UiEvent::MessageDelivered {
+                client_msg_id,
+                message,
+            });
         }
         ServerPacket::P2pIncomingOffer {
             session_id,

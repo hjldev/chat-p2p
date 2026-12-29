@@ -788,15 +788,37 @@ impl ChatApp {
         if content.is_empty() {
             return;
         }
+        if !self.state.connected {
+            self.show_toast("当前与服务器断开，正在自动重连，请稍候...", true, cx);
+            return;
+        }
+        let client_msg_id = uuid::Uuid::new_v4().to_string();
+        self.state
+            .pending_text_sends
+            .insert(client_msg_id.clone(), (peer_id.clone(), content.clone()));
         self.chat_composer.update(cx, |input, cx| {
             input.set_value("", window, cx);
         });
         self.backend.send(BackendCommand::SendTextMessage {
+            client_msg_id: client_msg_id.clone(),
             to_user_id: peer_id,
             content,
         });
         self.chat_scroll.scroll_to_bottom();
         cx.notify();
+
+        // Safety watchdog: never leave the send button stuck in "发送中..." if the network stalls.
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_secs(12))
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.state.pending_text_sends.remove(&client_msg_id).is_some() {
+                    app.show_toast("消息发送超时，请检查网络连接", true, cx);
+                }
+            });
+        })
+        .detach();
     }
 
     pub fn pick_and_send_file(&mut self, cx: &mut Context<Self>) {
@@ -1028,6 +1050,7 @@ impl ChatApp {
                 }
             }
             UiEvent::Disconnected(reason) => {
+                self.state.pending_text_sends.clear();
                 if self.state.me.is_some() {
                     self.show_toast(reason, true, cx);
                     self.state.connected = false;
@@ -1047,6 +1070,7 @@ impl ChatApp {
                 self.state.reconnecting = true;
                 self.state.reconnect_attempt = attempt;
                 self.state.reconnect_delay_secs = delay_secs;
+                self.state.pending_text_sends.clear();
                 for st in self.state.p2p_status_by_peer.values_mut() {
                     if matches!(st, PeerP2pStatus::Punching(_)) {
                         *st = PeerP2pStatus::Unknown;
@@ -1054,6 +1078,9 @@ impl ChatApp {
                 }
             }
             UiEvent::Toast { message, is_error } => {
+                if is_error {
+                    self.state.pending_text_sends.clear();
+                }
                 self.show_toast(message, is_error, cx);
             }
             UiEvent::StateSynced {
@@ -1173,7 +1200,32 @@ impl ChatApp {
                     self.chat_scroll.scroll_to_bottom();
                 }
             }
-            UiEvent::MessageDelivered(msg) => {
+            UiEvent::TextSendFailed {
+                client_msg_id,
+                peer_user_id,
+                reason,
+            } => {
+                if let Some((pid, content)) = self.state.pending_text_sends.remove(&client_msg_id) {
+                    // Restore unsent draft into the composer if the user is still viewing the same chat
+                    // and hasn't typed something else.
+                    if pid == peer_user_id
+                        && self.state.selected_chat_peer_id.as_deref() == Some(pid.as_str())
+                        && self.chat_composer.read(cx).value().trim().is_empty()
+                    {
+                        self.chat_composer.update(cx, |input, cx| {
+                            input.set_value(content, window, cx);
+                        });
+                    }
+                }
+                self.show_toast(reason, true, cx);
+            }
+            UiEvent::MessageDelivered {
+                client_msg_id,
+                message: msg,
+            } => {
+                if let Some(cid) = client_msg_id {
+                    self.state.pending_text_sends.remove(&cid);
+                }
                 let Some(me_id) = self.state.me.as_ref().map(|m| m.id.clone()) else {
                     return;
                 };
