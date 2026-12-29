@@ -507,8 +507,12 @@ impl ChatApp {
                 peer_user_id,
                 messages,
             } => {
+                let is_viewing = self.state.active_tab == ActiveTab::Chats
+                    && self.state.selected_chat_peer_id.as_deref() == Some(peer_user_id.as_str());
                 self.state.messages_by_peer.insert(peer_user_id, messages);
-                self.chat_scroll.scroll_to_bottom();
+                if is_viewing {
+                    self.chat_scroll.scroll_to_bottom();
+                }
             }
             UiEvent::MessageDelivered(msg) => {
                 let Some(me_id) = self.state.me.as_ref().map(|m| m.id.clone()) else {
@@ -601,9 +605,9 @@ impl ChatApp {
                 } else {
                     list.push(item);
                 }
+                let is_viewing = self.state.active_tab == ActiveTab::Chats
+                    && self.state.selected_chat_peer_id.as_deref() == Some(peer_id.as_str());
                 if let Some(peer) = self.state.find_peer(&peer_id).cloned() {
-                    let is_viewing = self.state.active_tab == ActiveTab::Chats
-                        && self.state.selected_chat_peer_id.as_deref() == Some(peer_id.as_str());
                     if is_incoming && !is_viewing {
                         self.state.toast = Some((
                             format!("⚡ {} 通过 P2P 直连发来文件「{}」", peer.nickname, file_name),
@@ -613,7 +617,9 @@ impl ChatApp {
                     self.state
                         .upsert_conversation_preview(peer, preview, ts, !is_viewing);
                 }
-                self.chat_scroll.scroll_to_bottom();
+                if is_viewing {
+                    self.chat_scroll.scroll_to_bottom();
+                }
             }
             UiEvent::FileTransferStatusUpdated {
                 peer_user_id,
@@ -631,8 +637,12 @@ impl ChatApp {
                 text,
                 is_warning,
             } => {
+                let is_viewing = self.state.active_tab == ActiveTab::Chats
+                    && self.state.selected_chat_peer_id.as_deref() == Some(peer_user_id.as_str());
                 self.state.add_notice(&peer_user_id, text, is_warning);
-                self.chat_scroll.scroll_to_bottom();
+                if is_viewing {
+                    self.chat_scroll.scroll_to_bottom();
+                }
             }
         }
         cx.notify();

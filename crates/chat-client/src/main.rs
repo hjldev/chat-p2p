@@ -90,6 +90,10 @@ fn main() {
         .with_assets(AllAssets)
         .run(move |cx: &mut App| {
             gpui_kit::init(cx);
+            gpui_kit::component::Theme::set_scrollbar_mode(
+                gpui_kit::component::scroll::ScrollbarMode::Hover,
+                cx,
+            );
 
             let bounds = Bounds::centered(None, size(px(1060.0), px(720.0)), cx);
             let options = WindowOptions {

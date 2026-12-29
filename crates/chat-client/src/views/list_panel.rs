@@ -114,19 +114,46 @@ pub fn render_list_panel(app: &mut ChatApp, cx: &mut Context<ChatApp>) -> impl I
                     ),
             )
         })
-        // Scrollable list content
+        // Scrollable list content (keep scrollbar overlay on outer stationary `.relative()` wrapper)
         .child(
             div()
-                .id("middle-list-scroll")
+                .relative()
+                .flex()
+                .flex_col()
                 .flex_1()
                 .min_h_0()
-                .overflow_y_scroll()
-                .track_scroll(&app.list_scroll)
-                .vertical_scrollbar(&app.list_scroll)
-                .child(match active_tab {
-                    ActiveTab::Chats => render_conversations_list(app, &filter_text, cx).into_any_element(),
-                    ActiveTab::Contacts => render_contacts_list(app, &filter_text, cx).into_any_element(),
-                }),
+                .min_w_0()
+                .overflow_hidden()
+                .child(
+                    div()
+                        .id("middle-list-scroll")
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .overflow_y_scroll()
+                        .restrict_scroll_to_axis()
+                        .track_scroll(&app.list_scroll)
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .flex_none()
+                                .w_full()
+                                .child(match active_tab {
+                                    ActiveTab::Chats => {
+                                        render_conversations_list(app, &filter_text, cx)
+                                            .into_any_element()
+                                    }
+                                    ActiveTab::Contacts => {
+                                        render_contacts_list(app, &filter_text, cx)
+                                            .into_any_element()
+                                    }
+                                }),
+                        ),
+                )
+                .vertical_scrollbar(&app.list_scroll),
         )
 }
 

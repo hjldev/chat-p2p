@@ -51,26 +51,45 @@ pub fn render_chat_panel(
         .bg(colors::c(colors::CHAT_BG))
         // Top header bar: Peer nickname + online badge + P2P direct status + probe button
         .child(render_chat_header(&peer, &p2p_status, cx))
-        // Scrollable message + P2P file transfer timeline
+        // Scrollable message + P2P file transfer timeline.
+        // Place `.vertical_scrollbar(...)` on a stationary `.relative()` wrapper outside
+        // `overflow_y_scroll()`, otherwise GPUI shifts the scrollbar overlay by `scroll_offset`
+        // together with scrolled messages and breaks thumb progress and dragging.
         .child(
             div()
-                .id("chat-timeline-scroll")
+                .relative()
+                .flex()
+                .flex_col()
                 .flex_1()
                 .min_h_0()
-                .overflow_y_scroll()
-                .track_scroll(&app.chat_scroll)
-                .vertical_scrollbar(&app.chat_scroll)
+                .min_w_0()
+                .overflow_hidden()
                 .child(
                     div()
+                        .id("chat-timeline-scroll")
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
                         .flex()
                         .flex_col()
-                        .gap_4()
-                        .px_6()
-                        .py_5()
-                        .children(timeline.into_iter().map(|item| {
-                            render_timeline_item(item, &me, &peer, cx).into_any_element()
-                        })),
-                ),
+                        .overflow_y_scroll()
+                        .restrict_scroll_to_axis()
+                        .track_scroll(&app.chat_scroll)
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .flex_none()
+                                .w_full()
+                                .gap_4()
+                                .px_6()
+                                .py_5()
+                                .children(timeline.into_iter().map(|item| {
+                                    render_timeline_item(item, &me, &peer, cx).into_any_element()
+                                })),
+                        ),
+                )
+                .vertical_scrollbar(&app.chat_scroll),
         )
         // Bottom WeChat-style composer area
         .child(

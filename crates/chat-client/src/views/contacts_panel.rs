@@ -47,13 +47,31 @@ fn render_new_friends_view(app: &mut ChatApp, cx: &mut Context<ChatApp>) -> impl
         .child(panel_header("新的朋友"))
         .child(
             div()
-                .id("new-friends-scroll")
+                .relative()
+                .flex()
+                .flex_col()
                 .flex_1()
                 .min_h_0()
-                .overflow_y_scroll()
-                .track_scroll(&app.contacts_scroll)
-                .vertical_scrollbar(&app.contacts_scroll)
-                .child(if requests.is_empty() {
+                .min_w_0()
+                .overflow_hidden()
+                .child(
+                    div()
+                        .id("new-friends-scroll")
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .overflow_y_scroll()
+                        .restrict_scroll_to_axis()
+                        .track_scroll(&app.contacts_scroll)
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .flex_none()
+                                .w_full()
+                                .child(if requests.is_empty() {
                     div()
                         .flex()
                         .flex_col()
@@ -207,6 +225,9 @@ fn render_new_friends_view(app: &mut ChatApp, cx: &mut Context<ChatApp>) -> impl
                         }))
                         .into_any_element()
                 }),
+                        ),
+                )
+                .vertical_scrollbar(&app.contacts_scroll),
         )
 }
 
@@ -229,11 +250,33 @@ fn render_add_friend_view(app: &mut ChatApp, cx: &mut Context<ChatApp>) -> impl 
         .child(panel_header("添加朋友"))
         .child(
             div()
+                .relative()
                 .flex()
                 .flex_col()
-                .gap_4()
-                .p_6()
-                .max_w(px(640.0))
+                .flex_1()
+                .min_h_0()
+                .min_w_0()
+                .overflow_hidden()
+                .child(
+                    div()
+                        .id("add-friend-scroll")
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .overflow_y_scroll()
+                        .restrict_scroll_to_axis()
+                        .track_scroll(&app.contacts_scroll)
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .flex_none()
+                                .w_full()
+                                .gap_4()
+                                .p_6()
+                                .max_w(px(640.0))
                 .child(
                     div()
                         .flex()
@@ -384,6 +427,9 @@ fn render_add_friend_view(app: &mut ChatApp, cx: &mut Context<ChatApp>) -> impl 
                         }))
                         .into_any_element()
                 }),
+                        ),
+                )
+                .vertical_scrollbar(&app.contacts_scroll),
         )
 }
 
