@@ -256,7 +256,7 @@ fn render_chat_header(
         } => (
             colors::WECHAT_GREEN_SOFT,
             0x137A3F,
-            format!("⚡ P2P 直连就绪·{} ({} · {}ms)", strategy, peer_addr, rtt_ms),
+            format!("⚡ P2P 直连已保持·{} ({} · {}ms)", strategy, peer_addr, rtt_ms),
         ),
         PeerP2pStatus::Unreachable { .. } => (
             colors::ERR_BG,

@@ -356,11 +356,11 @@ async fn query_public_rfc5389_stun(
     waiters: &Rfc5389WaiterMap,
     timeout: Duration,
 ) -> Vec<SocketAddr> {
-    let (res_tx, mut res_rx) = mpsc::unbounded_channel::<(usize, SocketAddr, SocketAddr)>();
+    let (res_tx, mut res_rx) = mpsc::unbounded_channel::<(SocketAddr, SocketAddr)>();
     let mut tx_ids: Vec<[u8; 12]> = Vec::with_capacity(PUBLIC_STUN_HOSTS.len());
     let mut handles = Vec::with_capacity(PUBLIC_STUN_HOSTS.len());
 
-    for (idx, &(host, port)) in PUBLIC_STUN_HOSTS.iter().enumerate() {
+    for &(host, port) in PUBLIC_STUN_HOSTS.iter() {
         let mut tx_id = [0u8; 12];
         rand::fill(&mut tx_id);
         let (tx, mut rx) = oneshot::channel();
@@ -386,7 +386,7 @@ async fn query_public_rfc5389_stun(
                     tokio::select! {
                         res = &mut rx => {
                             if let Ok(observed) = res {
-                                let _ = res_tx.send((idx, stun_addr, observed));
+                                let _ = res_tx.send((stun_addr, observed));
                             }
                             return;
                         }
@@ -397,21 +397,21 @@ async fn query_public_rfc5389_stun(
             }
 
             if let Ok(observed) = rx.await {
-                let _ = res_tx.send((idx, stun_addr, observed));
+                let _ = res_tx.send((stun_addr, observed));
             }
         }));
     }
     drop(res_tx);
 
     let deadline = tokio::time::Instant::now() + timeout;
-    let mut collected: Vec<(usize, SocketAddr)> = Vec::new();
+    let mut collected: Vec<SocketAddr> = Vec::new();
     let mut seen_servers: HashSet<SocketAddr> = HashSet::new();
 
     while collected.len() < TARGET_PUBLIC_OBSERVATIONS {
         match tokio::time::timeout_at(deadline, res_rx.recv()).await {
-            Ok(Some((idx, server_addr, observed))) => {
+            Ok(Some((server_addr, observed))) => {
                 if seen_servers.insert(server_addr) {
-                    collected.push((idx, observed));
+                    collected.push(observed);
                 }
             }
             Ok(None) | Err(_) => break,
@@ -428,8 +428,9 @@ async fn query_public_rfc5389_stun(
         }
     }
 
-    collected.sort_by_key(|(idx, _)| *idx);
-    collected.into_iter().map(|(_, addr)| addr).collect()
+    // Preserve chronological arrival order so Sequential Symmetric NAT port deltas
+    // are not scrambled by differing RTTs across public STUN servers.
+    collected
 }
 
 fn push_unique(list: &mut Vec<CandidateAddr>, item: CandidateAddr) {

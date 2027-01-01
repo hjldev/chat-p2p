@@ -1,5 +1,6 @@
 use crate::app_state::{FileTransferItem, FileTransferStatus, PeerP2pStatus, TransferDirection};
-use chat_p2p::{P2pEngine, P2pEvent};
+use chat_p2p::punch::PunchParams;
+use chat_p2p::{ExistingLinkUnavailable, P2pEngine, P2pEvent};
 use chat_protocol::{
     ChatMessage, ClientPacket, ConversationSummary, FriendInfo, FriendRequestItem, NatType,
     P2pPurpose, SecureTcpConnection, ServerEndpoint, ServerPacket, UserProfile,
@@ -10,7 +11,7 @@ use std::net::{SocketAddr, ToSocketAddrs};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::{Mutex, mpsc as tokio_mpsc};
+use tokio::sync::{Mutex, mpsc as tokio_mpsc, oneshot};
 use uuid::Uuid;
 
 /// Commands sent from the GPUI UI thread to the background Tokio networking engine.
@@ -134,6 +135,9 @@ pub enum UiEvent {
         peer_user_id: String,
         status: PeerP2pStatus,
     },
+    PeerP2pLinkClosed {
+        peer_user_id: String,
+    },
     FileTransferUpserted(FileTransferItem),
     FileTransferStatusUpdated {
         peer_user_id: String,
@@ -180,6 +184,7 @@ enum PendingInitiatedSession {
     Probe {
         peer_user_id: String,
         my_nat: NatType,
+        on_link_ready: Option<oneshot::Sender<()>>,
     },
     FileTransfer {
         transfer_id: String,
@@ -189,7 +194,28 @@ enum PendingInitiatedSession {
         file_name: String,
         file_size: u64,
         file_sha256: String,
+        on_link_ready: Option<oneshot::Sender<()>>,
     },
+}
+
+async fn get_peer_punch_lock(
+    locks: &Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
+    peer_user_id: &str,
+) -> Arc<Mutex<()>> {
+    let mut guard = locks.lock().await;
+    guard
+        .entry(peer_user_id.to_string())
+        .or_insert_with(|| Arc::new(Mutex::new(())))
+        .clone()
+}
+
+fn bind_guard_to_ready(guard: tokio::sync::OwnedMutexGuard<()>) -> oneshot::Sender<()> {
+    let (tx, rx) = oneshot::channel();
+    tokio::spawn(async move {
+        let _guard = guard;
+        let _ = rx.await;
+    });
+    tx
 }
 
 struct ActiveWs {
@@ -247,6 +273,8 @@ async fn run_backend(
     let pending_sessions: Arc<Mutex<HashMap<String, PendingInitiatedSession>>> =
         Arc::new(Mutex::new(HashMap::new()));
     let active_probes: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
+    let peer_punch_locks: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>> =
+        Arc::new(Mutex::new(HashMap::new()));
     let current_user_id: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let current_server_host: Arc<Mutex<String>> = Arc::new(Mutex::new("127.0.0.1".to_string()));
     let (ws_in_tx, mut ws_in_rx) = tokio_mpsc::unbounded_channel::<WsIncoming>();
@@ -372,6 +400,7 @@ async fn run_backend(
                         *current_user_id.lock().await = None;
                         pending_sessions.lock().await.clear();
                         active_probes.lock().await.clear();
+                        p2p.close_all_peer_links();
                         *current_server_host.lock().await = extract_host(&server_url);
 
                         if let Some(creds) = saved_session.as_mut() {
@@ -441,6 +470,7 @@ async fn run_backend(
                         *current_user_id.lock().await = None;
                         pending_sessions.lock().await.clear();
                         active_probes.lock().await.clear();
+                        p2p.close_all_peer_links();
                     }
                     BackendCommand::SearchUsers { query } => {
                         if !send_ws_or_warn(&active_ws, ClientPacket::SearchUsers { query }, &ui_tx) {
@@ -559,8 +589,69 @@ async fn run_backend(
                         let p2p_c = p2p.clone();
                         let pending_c = pending_sessions.clone();
                         let probes_c = active_probes.clone();
+                        let locks_c = peer_punch_locks.clone();
                         let ui_c = ui_tx.clone();
                         tokio::spawn(async move {
+                            // Fast path: reuse and verify existing persistent P2P link.
+                            if p2p_c.has_live_peer_link(&peer_user_id) {
+                                if let Some((peer_addr, rtt_ms, strategy)) =
+                                    p2p_c.verify_peer_link(&peer_user_id, Duration::from_secs(2)).await
+                                {
+                                    let _ = ui_c.unbounded_send(UiEvent::PeerP2pStatusChanged {
+                                        peer_user_id: peer_user_id.clone(),
+                                        status: PeerP2pStatus::DirectReady {
+                                            peer_addr,
+                                            rtt_ms,
+                                            strategy: strategy.label_zh().to_string(),
+                                        },
+                                    });
+                                    let _ = ui_c.unbounded_send(UiEvent::SystemNotice {
+                                        peer_user_id: peer_user_id.clone(),
+                                        text: format!(
+                                            "P2P 直连通道保持活跃（{}，{}，RTT {}ms），传文件无需重新打洞。",
+                                            strategy.label_zh(),
+                                            peer_addr,
+                                            rtt_ms
+                                        ),
+                                        is_warning: false,
+                                    });
+                                    probes_c.lock().await.remove(&peer_user_id);
+                                    return;
+                                }
+                            }
+
+                            let peer_lock = get_peer_punch_lock(&locks_c, &peer_user_id).await;
+                            let punch_guard = peer_lock.lock_owned().await;
+
+                            // Re-check after acquiring lock in case a concurrent transfer just established it.
+                            if p2p_c.has_live_peer_link(&peer_user_id) {
+                                if let Some((peer_addr, rtt_ms, strategy)) =
+                                    p2p_c.verify_peer_link(&peer_user_id, Duration::from_secs(2)).await
+                                {
+                                    drop(punch_guard);
+                                    let _ = ui_c.unbounded_send(UiEvent::PeerP2pStatusChanged {
+                                        peer_user_id: peer_user_id.clone(),
+                                        status: PeerP2pStatus::DirectReady {
+                                            peer_addr,
+                                            rtt_ms,
+                                            strategy: strategy.label_zh().to_string(),
+                                        },
+                                    });
+                                    let _ = ui_c.unbounded_send(UiEvent::SystemNotice {
+                                        peer_user_id: peer_user_id.clone(),
+                                        text: format!(
+                                            "P2P 直连通道保持活跃（{}，{}，RTT {}ms），传文件无需重新打洞。",
+                                            strategy.label_zh(),
+                                            peer_addr,
+                                            rtt_ms
+                                        ),
+                                        is_warning: false,
+                                    });
+                                    probes_c.lock().await.remove(&peer_user_id);
+                                    return;
+                                }
+                            }
+
                             let session_id = Uuid::new_v4().to_string();
                             let _ = ui_c.unbounded_send(UiEvent::PeerP2pStatusChanged {
                                 peer_user_id: peer_user_id.clone(),
@@ -569,11 +660,13 @@ async fn run_backend(
                                 ),
                             });
                             let discovery = p2p_c.discover_candidates_and_nat().await;
+                            let ready_tx = bind_guard_to_ready(punch_guard);
                             pending_c.lock().await.insert(
                                 session_id.clone(),
                                 PendingInitiatedSession::Probe {
                                     peer_user_id: peer_user_id.clone(),
                                     my_nat: discovery.nat_type,
+                                    on_link_ready: Some(ready_tx),
                                 },
                             );
                             if ws_tx
@@ -611,6 +704,8 @@ async fn run_backend(
                         };
                         let p2p_c = p2p.clone();
                         let pending_c = pending_sessions.clone();
+                        let locks_c = peer_punch_locks.clone();
+                        let current_uid_c = current_user_id.clone();
                         let ui_c = ui_tx.clone();
                         tokio::spawn(async move {
                             let file_name = file_path
@@ -651,16 +746,22 @@ async fn run_backend(
                             };
                             let file_sha256 = String::new();
 
-                            let session_id = Uuid::new_v4().to_string();
                             let transfer_id = Uuid::new_v4().to_string();
                             let now = chrono::Utc::now().timestamp_millis();
+                            let had_live_link = p2p_c.has_live_peer_link(&peer_user_id);
 
-                            let _ = ui_c.unbounded_send(UiEvent::PeerP2pStatusChanged {
-                                peer_user_id: peer_user_id.clone(),
-                                status: PeerP2pStatus::Punching(
-                                    "正在通过 STUN 探测外网地址与 NAT 类型...".to_string(),
-                                ),
-                            });
+                            let initial_status = if had_live_link {
+                                "正在复用已建立的 P2P 直连通道...".to_string()
+                            } else {
+                                "正在探测本机 NAT 类型并交换打洞信令...".to_string()
+                            };
+
+                            if !had_live_link {
+                                let _ = ui_c.unbounded_send(UiEvent::PeerP2pStatusChanged {
+                                    peer_user_id: peer_user_id.clone(),
+                                    status: PeerP2pStatus::Punching(initial_status.clone()),
+                                });
+                            }
                             let mut cancel_rx = p2p_c.register_transfer_cancel(&transfer_id).await;
                             let _ = ui_c.unbounded_send(UiEvent::FileTransferUpserted(FileTransferItem {
                                 transfer_id: transfer_id.clone(),
@@ -669,15 +770,108 @@ async fn run_backend(
                                 file_name: file_name.clone(),
                                 file_size,
                                 local_source_path: Some(file_path.clone()),
-                                status: FileTransferStatus::Punching(
-                                    "正在探测本机 NAT 类型并交换打洞信令...".to_string(),
-                                ),
+                                status: FileTransferStatus::Punching(initial_status),
                                 created_at_ms: now,
                             }));
+
+                            // Fast path: reuse already-established persistent direct QUIC link
+                            // without re-running STUN, signaling, or NAT hole punching.
+                            if had_live_link {
+                                let my_uid = current_uid_c.lock().await.clone().unwrap_or_default();
+                                match p2p_c
+                                    .send_file_on_existing_link(
+                                        transfer_id.clone(),
+                                        my_uid,
+                                        peer_user_id.clone(),
+                                        file_path.clone(),
+                                        file_name.clone(),
+                                        file_size,
+                                        file_sha256.clone(),
+                                        Duration::from_millis(1_500),
+                                    )
+                                    .await
+                                {
+                                    Ok(()) | Err(ExistingLinkUnavailable::Cancelled) => return,
+                                    Err(ExistingLinkUnavailable::NoLiveLink) => {
+                                        let _ = ui_c.unbounded_send(UiEvent::FileTransferStatusUpdated {
+                                            peer_user_id: peer_user_id.clone(),
+                                            transfer_id: transfer_id.clone(),
+                                            status: FileTransferStatus::Punching(
+                                                "直连通道已断开，正在重新探测并自动打洞..."
+                                                    .to_string(),
+                                            ),
+                                        });
+                                    }
+                                }
+                            }
+
+                            // Punch path: serialize concurrent hole-punching per peer so only one
+                            // punch runs at a time and subsequent queued transfers reuse it.
+                            let peer_lock = get_peer_punch_lock(&locks_c, &peer_user_id).await;
+                            let mut tried_reuse_after_lock = false;
+                            let punch_guard = loop {
+                                let guard = tokio::select! {
+                                    biased;
+                                    _ = chat_p2p::transfer::wait_cancelled(&mut cancel_rx) => {
+                                        p2p_c.clear_transfer_cancel(&transfer_id).await;
+                                        let _ = ui_c.unbounded_send(UiEvent::FileTransferStatusUpdated {
+                                            peer_user_id,
+                                            transfer_id,
+                                            status: FileTransferStatus::Cancelled {
+                                                reason: "已取消发送".to_string(),
+                                            },
+                                        });
+                                        return;
+                                    }
+                                    g = peer_lock.clone().lock_owned() => g,
+                                };
+
+                                if !tried_reuse_after_lock && p2p_c.has_live_peer_link(&peer_user_id) {
+                                    tried_reuse_after_lock = true;
+                                    drop(guard);
+                                    let my_uid = current_uid_c.lock().await.clone().unwrap_or_default();
+                                    match p2p_c
+                                        .send_file_on_existing_link(
+                                            transfer_id.clone(),
+                                            my_uid,
+                                            peer_user_id.clone(),
+                                            file_path.clone(),
+                                            file_name.clone(),
+                                            file_size,
+                                            file_sha256.clone(),
+                                            Duration::from_millis(1_500),
+                                        )
+                                        .await
+                                    {
+                                        Ok(()) | Err(ExistingLinkUnavailable::Cancelled) => return,
+                                        Err(ExistingLinkUnavailable::NoLiveLink) => {
+                                            let _ = ui_c.unbounded_send(UiEvent::FileTransferStatusUpdated {
+                                                peer_user_id: peer_user_id.clone(),
+                                                transfer_id: transfer_id.clone(),
+                                                status: FileTransferStatus::Punching(
+                                                    "直连通道已断开，正在重新探测并自动打洞..."
+                                                        .to_string(),
+                                                ),
+                                            });
+                                            continue;
+                                        }
+                                    }
+                                }
+
+                                break guard;
+                            };
+
+                            let _ = ui_c.unbounded_send(UiEvent::PeerP2pStatusChanged {
+                                peer_user_id: peer_user_id.clone(),
+                                status: PeerP2pStatus::Punching(
+                                    "正在通过 STUN 探测外网地址与 NAT 类型...".to_string(),
+                                ),
+                            });
 
                             let discovery = tokio::select! {
                                 biased;
                                 _ = chat_p2p::transfer::wait_cancelled(&mut cancel_rx) => {
+                                    drop(punch_guard);
                                     p2p_c.clear_transfer_cancel(&transfer_id).await;
                                     let _ = ui_c.unbounded_send(UiEvent::FileTransferStatusUpdated {
                                         peer_user_id,
@@ -692,6 +886,7 @@ async fn run_backend(
                             };
 
                             if p2p_c.is_transfer_cancelled(&transfer_id).await {
+                                drop(punch_guard);
                                 p2p_c.clear_transfer_cancel(&transfer_id).await;
                                 let _ = ui_c.unbounded_send(UiEvent::FileTransferStatusUpdated {
                                     peer_user_id,
@@ -703,6 +898,8 @@ async fn run_backend(
                                 return;
                             }
 
+                            let session_id = Uuid::new_v4().to_string();
+                            let ready_tx = bind_guard_to_ready(punch_guard);
                             pending_c.lock().await.insert(
                                 session_id.clone(),
                                 PendingInitiatedSession::FileTransfer {
@@ -713,22 +910,37 @@ async fn run_backend(
                                     file_name: file_name.clone(),
                                     file_size,
                                     file_sha256: file_sha256.clone(),
+                                    on_link_ready: Some(ready_tx),
                                 },
                             );
 
-                            let _ = ws_tx.send(ClientPacket::P2pOffer {
-                                session_id: session_id.clone(),
-                                to_user_id: peer_user_id.clone(),
-                                purpose: P2pPurpose::FileTransfer {
-                                    transfer_id: transfer_id.clone(),
-                                    file_name,
-                                    file_size,
-                                    file_sha256,
-                                },
-                                candidates: discovery.candidates,
-                                cert_sha256: p2p_c.cert_sha256().to_string(),
-                                nat_type: discovery.nat_type,
-                            });
+                            if ws_tx
+                                .send(ClientPacket::P2pOffer {
+                                    session_id: session_id.clone(),
+                                    to_user_id: peer_user_id.clone(),
+                                    purpose: P2pPurpose::FileTransfer {
+                                        transfer_id: transfer_id.clone(),
+                                        file_name,
+                                        file_size,
+                                        file_sha256,
+                                    },
+                                    candidates: discovery.candidates,
+                                    cert_sha256: p2p_c.cert_sha256().to_string(),
+                                    nat_type: discovery.nat_type,
+                                })
+                                .is_err()
+                            {
+                                pending_c.lock().await.remove(&session_id);
+                                p2p_c.clear_transfer_cancel(&transfer_id).await;
+                                let _ = ui_c.unbounded_send(UiEvent::FileTransferStatusUpdated {
+                                    peer_user_id,
+                                    transfer_id,
+                                    status: FileTransferStatus::FailedDirectUnavailable {
+                                        reason: "发送 P2P 信令失败，与服务器连接已断开".to_string(),
+                                    },
+                                });
+                                return;
+                            }
 
                             spawn_signaling_timeout(
                                 pending_c,
@@ -895,7 +1107,7 @@ async fn run_backend(
             }
 
             Some(p2p_ev) = p2p_rx.recv() => {
-                handle_p2p_event(p2p_ev, &ui_tx);
+                handle_p2p_event(p2p_ev, &p2p, &ui_tx);
             }
         }
     }
@@ -969,6 +1181,9 @@ async fn handle_server_packet(
             });
         }
         ServerPacket::PresenceChanged { user_id, online } => {
+            if !online {
+                p2p.close_peer_link(&user_id);
+            }
             let _ = ui_tx.unbounded_send(UiEvent::PresenceChanged { user_id, online });
         }
         ServerPacket::HistoryLoaded {
@@ -1042,6 +1257,11 @@ async fn handle_server_packet(
                         });
                     }
                     Err(reason) => {
+                        if reason == chat_p2p::punch::PUNCH_SUPERSEDED_ERR
+                            || p2p_c.has_live_peer_link(&from_user_id)
+                        {
+                            return;
+                        }
                         let _ = ui_c.unbounded_send(UiEvent::PeerP2pStatusChanged {
                             peer_user_id: from_user_id.clone(),
                             status: PeerP2pStatus::Unreachable {
@@ -1085,6 +1305,7 @@ async fn handle_server_packet(
                 PendingInitiatedSession::Probe {
                     peer_user_id,
                     my_nat,
+                    on_link_ready,
                 } => {
                     let probes_c = active_probes.clone();
                     tokio::spawn(async move {
@@ -1099,13 +1320,14 @@ async fn handle_server_packet(
                                 Duration::from_secs(22),
                             )
                             .await;
+                        drop(on_link_ready);
                         probes_c.lock().await.remove(&peer_user_id);
                         match res {
                             Ok(punched) => {
                                 let _ = ui_c.unbounded_send(UiEvent::SystemNotice {
                                     peer_user_id,
                                     text: format!(
-                                        "P2P 自动打洞探测成功（{}）！已建立 QUIC 直连（{}，RTT {}ms），可直接高速互传文件。",
+                                        "P2P 自动打洞探测成功（{}）！已建立并保持 QUIC 直连（{}，RTT {}ms），后续互传文件无需重新打洞。",
                                         punched.strategy.label_zh(),
                                         punched.peer_addr,
                                         punched.rtt_ms
@@ -1140,24 +1362,30 @@ async fn handle_server_packet(
                     file_name,
                     file_size,
                     file_sha256,
+                    on_link_ready,
                 } => {
                     let _ = from_user_id;
                     tokio::spawn(async move {
+                        let params = PunchParams::standard(
+                            session_id,
+                            my_nat,
+                            peer_nat,
+                            candidates,
+                            true,
+                            Duration::from_secs(22),
+                        );
                         p2p_c
-                            .send_file_direct(
-                                session_id,
+                            .send_file_direct_with_ready(
                                 transfer_id,
                                 my_uid,
                                 peer_user_id,
-                                my_nat,
-                                peer_nat,
-                                candidates,
+                                params,
                                 cert_sha256,
                                 file_path,
                                 file_name,
                                 file_size,
                                 file_sha256,
-                                Duration::from_secs(22),
+                                on_link_ready,
                             )
                             .await;
                     });
@@ -1198,7 +1426,11 @@ async fn handle_server_packet(
     }
 }
 
-fn handle_p2p_event(ev: P2pEvent, ui_tx: &futures_mpsc::UnboundedSender<UiEvent>) {
+fn handle_p2p_event(
+    ev: P2pEvent,
+    p2p: &P2pEngine,
+    ui_tx: &futures_mpsc::UnboundedSender<UiEvent>,
+) {
     match ev {
         P2pEvent::StunUpdated {
             reflexive_addr,
@@ -1235,6 +1467,9 @@ fn handle_p2p_event(ev: P2pEvent, ui_tx: &futures_mpsc::UnboundedSender<UiEvent>
                     strategy: strategy.label_zh().to_string(),
                 },
             });
+        }
+        P2pEvent::DirectLinkClosed { peer_user_id, .. } => {
+            let _ = ui_tx.unbounded_send(UiEvent::PeerP2pLinkClosed { peer_user_id });
         }
         P2pEvent::IncomingFileOffer {
             transfer_id,
@@ -1322,12 +1557,15 @@ fn handle_p2p_event(ev: P2pEvent, ui_tx: &futures_mpsc::UnboundedSender<UiEvent>
             peer_user_id,
             reason,
         } => {
-            let _ = ui_tx.unbounded_send(UiEvent::PeerP2pStatusChanged {
-                peer_user_id: peer_user_id.clone(),
-                status: PeerP2pStatus::Unreachable {
-                    reason: reason.clone(),
-                },
-            });
+            let link_still_alive = p2p.has_live_peer_link(&peer_user_id);
+            if !link_still_alive {
+                let _ = ui_tx.unbounded_send(UiEvent::PeerP2pStatusChanged {
+                    peer_user_id: peer_user_id.clone(),
+                    status: PeerP2pStatus::Unreachable {
+                        reason: reason.clone(),
+                    },
+                });
+            }
             let _ = ui_tx.unbounded_send(UiEvent::FileTransferStatusUpdated {
                 peer_user_id: peer_user_id.clone(),
                 transfer_id,
@@ -1335,12 +1573,17 @@ fn handle_p2p_event(ev: P2pEvent, ui_tx: &futures_mpsc::UnboundedSender<UiEvent>
                     reason: reason.clone(),
                 },
             });
-            let _ = ui_tx.unbounded_send(UiEvent::SystemNotice {
-                peer_user_id,
-                text: format!(
+            let notice_text = if link_still_alive {
+                format!("文件传输失败：{}", reason)
+            } else {
+                format!(
                     "P2P 自动打洞失败（{}），无法直接传输文件。当前仅支持通过服务器发送普通文字消息。",
                     reason
-                ),
+                )
+            };
+            let _ = ui_tx.unbounded_send(UiEvent::SystemNotice {
+                peer_user_id,
+                text: notice_text,
                 is_warning: true,
             });
         }
@@ -1592,6 +1835,203 @@ mod tests {
         backend.send(BackendCommand::Disconnect);
         server2.shutdown();
         server3.shutdown();
+        let _ = tokio::fs::remove_dir_all(&tmp).await;
+    }
+
+    #[tokio::test]
+    async fn reuses_single_hole_punch_across_multiple_bidirectional_file_transfers() {
+        let tmp = std::env::temp_dir().join(format!("chat_backend_reuse_{}", Uuid::new_v4()));
+        let dl_a = tmp.join("dl_a");
+        let dl_b = tmp.join("dl_b");
+        tokio::fs::create_dir_all(&dl_a).await.unwrap();
+        tokio::fs::create_dir_all(&dl_b).await.unwrap();
+        let db_path = tmp.join("server.db");
+
+        let f1 = tmp.join("a1.bin");
+        let f2 = tmp.join("a2.bin");
+        let f3 = tmp.join("b1.bin");
+        let p1: Vec<u8> = (0..(64 * 1024)).map(|i| (i % 251) as u8).collect();
+        let p2: Vec<u8> = (0..(96 * 1024)).map(|i| ((i * 3) % 256) as u8).collect();
+        let p3: Vec<u8> = (0..(80 * 1024)).map(|i| ((i * 9) % 256) as u8).collect();
+        tokio::fs::write(&f1, &p1).await.unwrap();
+        tokio::fs::write(&f2, &p2).await.unwrap();
+        tokio::fs::write(&f3, &p3).await.unwrap();
+
+        let server = chat_server::start_server(
+            "127.0.0.1:0".parse().unwrap(),
+            "127.0.0.1:0".parse().unwrap(),
+            &db_path,
+        )
+        .await
+        .expect("start server");
+        let target = format!("{}#{}", server.tcp_addr, server.server_fingerprint_sha256);
+
+        let (backend_a, mut rx_a) = BackendHandle::spawn(dl_a);
+        let (backend_b, mut rx_b) = BackendHandle::spawn(dl_b);
+
+        backend_a.send(BackendCommand::Register {
+            server_url: target.clone(),
+            username: "alice_reuse".into(),
+            nickname: "Alice".into(),
+            password: "password123".into(),
+            invite_code: String::new(),
+        });
+        let alice_id = match wait_event(&mut rx_a, Duration::from_secs(5), |e| {
+            matches!(e, UiEvent::AuthOk { .. })
+        })
+        .await
+        {
+            UiEvent::AuthOk { user } => user.id,
+            _ => unreachable!(),
+        };
+
+        backend_b.send(BackendCommand::Register {
+            server_url: target,
+            username: "bob_reuse".into(),
+            nickname: "Bob".into(),
+            password: "password123".into(),
+            invite_code: String::new(),
+        });
+        let bob_id = match wait_event(&mut rx_b, Duration::from_secs(5), |e| {
+            matches!(e, UiEvent::AuthOk { .. })
+        })
+        .await
+        {
+            UiEvent::AuthOk { user } => user.id,
+            _ => unreachable!(),
+        };
+
+        // Become friends.
+        backend_a.send(BackendCommand::SendFriendRequest {
+            to_user_id: bob_id.clone(),
+            greeting: "hi".into(),
+        });
+        let req_id = match wait_event(&mut rx_b, Duration::from_secs(5), |e| {
+            matches!(e, UiEvent::FriendRequestCreated(_))
+        })
+        .await
+        {
+            UiEvent::FriendRequestCreated(r) => r.id,
+            _ => unreachable!(),
+        };
+        backend_b.send(BackendCommand::RespondFriendRequest {
+            request_id: req_id,
+            accept: true,
+        });
+        wait_event(&mut rx_a, Duration::from_secs(5), |e| {
+            matches!(e, UiEvent::FriendRequestUpdated { new_friend: Some(_), .. })
+        })
+        .await;
+        wait_event(&mut rx_b, Duration::from_secs(5), |e| {
+            matches!(e, UiEvent::FriendRequestUpdated { new_friend: Some(_), .. })
+        })
+        .await;
+
+        // 1. Alice probes once to establish persistent P2P link.
+        backend_a.send(BackendCommand::ProbeP2p {
+            peer_user_id: bob_id.clone(),
+        });
+        wait_event(&mut rx_a, Duration::from_secs(8), |e| {
+            matches!(e, UiEvent::PeerP2pStatusChanged { peer_user_id, status: PeerP2pStatus::DirectReady { .. } } if peer_user_id == &bob_id)
+        })
+        .await;
+        wait_event(&mut rx_b, Duration::from_secs(8), |e| {
+            matches!(e, UiEvent::PeerP2pStatusChanged { peer_user_id, status: PeerP2pStatus::DirectReady { .. } } if peer_user_id == &alice_id)
+        })
+        .await;
+
+        // Drain stale events before sending files.
+        while rx_a.try_recv().is_ok() {}
+        while rx_b.try_recv().is_ok() {}
+
+        async fn transfer_via_backend(
+            sender: &BackendHandle,
+            sender_rx: &mut futures_mpsc::UnboundedReceiver<UiEvent>,
+            receiver: &BackendHandle,
+            receiver_rx: &mut futures_mpsc::UnboundedReceiver<UiEvent>,
+            receiver_id: &str,
+            path: PathBuf,
+            expected: &[u8],
+        ) {
+            sender.send(BackendCommand::SendFile {
+                peer_user_id: receiver_id.to_string(),
+                file_path: path,
+            });
+
+            let mut saved_path = None;
+            let mut transfer_id = String::new();
+            tokio::time::timeout(Duration::from_secs(6), async {
+                while let Some(ev) = receiver_rx.next().await {
+                    match ev {
+                        UiEvent::PeerP2pStatusChanged {
+                            status: PeerP2pStatus::Punching(stage),
+                            ..
+                        } => {
+                            panic!("receiver should not re-punch on reused link: {stage}");
+                        }
+                        UiEvent::FileTransferUpserted(item)
+                            if item.direction == TransferDirection::Incoming =>
+                        {
+                            transfer_id = item.transfer_id.clone();
+                            receiver.send(BackendCommand::RespondIncomingFile {
+                                transfer_id: item.transfer_id,
+                                accept: true,
+                            });
+                        }
+                        UiEvent::FileTransferStatusUpdated {
+                            transfer_id: tid,
+                            status: FileTransferStatus::Completed { saved_path: sp },
+                            ..
+                        } if tid == transfer_id => {
+                            saved_path = sp;
+                            break;
+                        }
+                        UiEvent::FileTransferStatusUpdated {
+                            status: FileTransferStatus::FailedDirectUnavailable { reason },
+                            ..
+                        } => panic!("receiver transfer failed: {reason}"),
+                        _ => {}
+                    }
+                }
+            })
+            .await
+            .expect("timed out waiting for receiver completion");
+
+            tokio::time::timeout(Duration::from_secs(6), async {
+                while let Some(ev) = sender_rx.next().await {
+                    match ev {
+                        UiEvent::PeerP2pStatusChanged {
+                            status: PeerP2pStatus::Punching(stage),
+                            ..
+                        } => {
+                            panic!("sender should not re-punch on reused link: {stage}");
+                        }
+                        UiEvent::FileTransferStatusUpdated {
+                            status: FileTransferStatus::Completed { .. },
+                            ..
+                        } => break,
+                        UiEvent::FileTransferStatusUpdated {
+                            status: FileTransferStatus::FailedDirectUnavailable { reason },
+                            ..
+                        } => panic!("sender transfer failed: {reason}"),
+                        _ => {}
+                    }
+                }
+            })
+            .await
+            .expect("timed out waiting for sender completion");
+
+            assert_eq!(tokio::fs::read(saved_path.unwrap()).await.unwrap(), expected);
+        }
+
+        // 2. Alice sends 2 files and Bob sends 1 file back — ZERO re-punching!
+        transfer_via_backend(&backend_a, &mut rx_a, &backend_b, &mut rx_b, &bob_id, f1, &p1).await;
+        transfer_via_backend(&backend_a, &mut rx_a, &backend_b, &mut rx_b, &bob_id, f2, &p2).await;
+        transfer_via_backend(&backend_b, &mut rx_b, &backend_a, &mut rx_a, &alice_id, f3, &p3).await;
+
+        backend_a.send(BackendCommand::Disconnect);
+        backend_b.send(BackendCommand::Disconnect);
+        server.shutdown();
         let _ = tokio::fs::remove_dir_all(&tmp).await;
     }
 }

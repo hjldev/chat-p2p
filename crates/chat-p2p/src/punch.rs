@@ -8,10 +8,60 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use tokio::net::UdpSocket;
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio::task::JoinSet;
 
 pub type ConePinholes = Arc<std::sync::Mutex<HashSet<SocketAddr>>>;
+
+pub const PUNCH_SUPERSEDED_ERR: &str = "已有新的 P2P 打洞请求，旧会话已取消";
+
+/// Optional external coordination signals for an active hole-punch run.
+#[derive(Default)]
+pub struct PunchControl {
+    /// Fires when the responder's QUIC acceptor already received a verified connection
+    /// for this session, allowing the punch loop to exit early.
+    pub external_quic_connected: Option<oneshot::Receiver<SocketAddr>>,
+    /// Fires when a newer punch request supersedes this one for the same peer.
+    pub cancel_rx: Option<oneshot::Receiver<()>>,
+}
+
+enum PhaseResult {
+    Won(PunchSuccess),
+    TimedOut,
+    ExternalQuicConnected(SocketAddr),
+    Cancelled,
+}
+
+async fn wait_external_quic(rx: &mut Option<oneshot::Receiver<SocketAddr>>) -> SocketAddr {
+    let Some(r) = rx.as_mut() else {
+        return std::future::pending().await;
+    };
+    match r.await {
+        Ok(addr) => {
+            *rx = None;
+            addr
+        }
+        Err(_) => {
+            *rx = None;
+            std::future::pending().await
+        }
+    }
+}
+
+async fn wait_punch_cancel(rx: &mut Option<oneshot::Receiver<()>>) {
+    let Some(r) = rx.as_mut() else {
+        return std::future::pending().await;
+    };
+    match r.await {
+        Ok(()) => {
+            *rx = None;
+        }
+        Err(_) => {
+            *rx = None;
+            std::future::pending::<()>().await;
+        }
+    }
+}
 
 /// Strategy that ultimately succeeded in establishing direct UDP reachability.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -127,9 +177,34 @@ pub async fn run_progressive_hole_punch<F>(
 where
     F: Fn(String) + Send + Sync + 'static,
 {
+    run_progressive_hole_punch_with_control(
+        main_socket,
+        sessions,
+        simulate_nat_block,
+        params,
+        PunchControl::default(),
+        on_progress,
+    )
+    .await
+}
+
+pub async fn run_progressive_hole_punch_with_control<F>(
+    main_socket: Arc<UdpSocket>,
+    sessions: PunchSessionMap,
+    simulate_nat_block: Arc<AtomicBool>,
+    params: PunchParams,
+    mut control: PunchControl,
+    on_progress: F,
+) -> Result<PunchSuccess, String>
+where
+    F: Fn(String) + Send + Sync + 'static,
+{
     if params.peer_candidates.is_empty() {
         return Err("对方未提供可用的候选网络地址".to_string());
     }
+
+    let mut base_targets: Vec<SocketAddr> = params.peer_candidates.iter().map(|c| c.addr).collect();
+    base_targets.dedup();
 
     let session_id = session_id_to_bytes(&params.session_id);
     let (fb_tx, mut fb_rx) = mpsc::unbounded_channel();
@@ -154,19 +229,36 @@ where
         .min(Duration::from_millis(2_200));
     let phase1_deadline = (tokio::time::Instant::now() + phase1_budget).min(overall_deadline);
 
-    if let Some(win) = run_phase1_direct(
+    match run_phase1_direct(
         &main_socket,
         &mut fb_rx,
         &simulate_nat_block,
         params.cone_pinholes.as_ref(),
         session_id,
-        &params.peer_candidates,
+        &base_targets,
         phase1_deadline,
+        &mut control,
     )
     .await
     {
-        schedule_session_cleanup(sessions, session_id);
-        return Ok(win);
+        PhaseResult::Won(win) => {
+            schedule_session_cleanup(sessions, session_id);
+            return Ok(win);
+        }
+        PhaseResult::ExternalQuicConnected(peer_addr) => {
+            schedule_session_cleanup(sessions, session_id);
+            return Ok(PunchSuccess {
+                peer_addr,
+                rtt_ms: 1,
+                winning_socket: None,
+                strategy: PunchStrategy::Direct,
+            });
+        }
+        PhaseResult::Cancelled => {
+            schedule_session_cleanup(sessions, session_id);
+            return Err(PUNCH_SUPERSEDED_ERR.to_string());
+        }
+        PhaseResult::TimedOut => {}
     }
 
     if tokio::time::Instant::now() >= overall_deadline || simulate_nat_block.load(Ordering::Relaxed)
@@ -224,10 +316,12 @@ where
                 &simulate_nat_block,
                 session_id,
                 peer_pub,
+                &base_targets,
                 16,
                 phase2_deadline,
                 PunchStrategy::PortPrediction,
                 params.is_initiator,
+                &mut control,
             )
             .await
         } else {
@@ -239,17 +333,35 @@ where
                 params.cone_pinholes.as_ref(),
                 session_id,
                 peer_pub.ip(),
+                &base_targets,
                 ports,
                 phase2_deadline,
                 PunchStrategy::PortPrediction,
+                &mut control,
                 |_| {},
             )
             .await
         };
 
-        if let Some(win) = p2_res {
-            schedule_session_cleanup(sessions, session_id);
-            return Ok(win);
+        match p2_res {
+            PhaseResult::Won(win) => {
+                schedule_session_cleanup(sessions, session_id);
+                return Ok(win);
+            }
+            PhaseResult::ExternalQuicConnected(peer_addr) => {
+                schedule_session_cleanup(sessions, session_id);
+                return Ok(PunchSuccess {
+                    peer_addr,
+                    rtt_ms: 1,
+                    winning_socket: None,
+                    strategy: PunchStrategy::PortPrediction,
+                });
+            }
+            PhaseResult::Cancelled => {
+                schedule_session_cleanup(sessions, session_id);
+                return Err(PUNCH_SUPERSEDED_ERR.to_string());
+            }
+            PhaseResult::TimedOut => {}
         }
     }
 
@@ -278,10 +390,12 @@ where
             &simulate_nat_block,
             session_id,
             peer_pub,
+            &base_targets,
             k,
             overall_deadline,
             PunchStrategy::BirthdayAttack,
             params.is_initiator,
+            &mut control,
         )
         .await
     } else {
@@ -293,9 +407,11 @@ where
             params.cone_pinholes.as_ref(),
             session_id,
             peer_pub.ip(),
+            &base_targets,
             ports,
             overall_deadline,
             PunchStrategy::BirthdayAttack,
+            &mut control,
             |probed| {
                 on_progress(format!(
                     "阶段 3/3：多端口碰撞打洞中（已探测 {} 个端口）...",
@@ -308,8 +424,15 @@ where
 
     schedule_session_cleanup(sessions, session_id);
     match p3_res {
-        Some(win) => Ok(win),
-        None => Err(format!(
+        PhaseResult::Won(win) => Ok(win),
+        PhaseResult::ExternalQuicConnected(peer_addr) => Ok(PunchSuccess {
+            peer_addr,
+            rtt_ms: 1,
+            winning_socket: None,
+            strategy: PunchStrategy::BirthdayAttack,
+        }),
+        PhaseResult::Cancelled => Err(PUNCH_SUPERSEDED_ERR.to_string()),
+        PhaseResult::TimedOut => Err(format!(
             "P2P 三阶段自动打洞超时（{:.1}s，本地: {} ↔ 对方: {}），双方网络无法直接互通",
             start.elapsed().as_secs_f32(),
             params.my_nat.label_zh(),
@@ -344,17 +467,18 @@ fn select_public_candidate(candidates: &[CandidateAddr]) -> Option<SocketAddr> {
         .map(|c| c.addr)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_phase1_direct(
     socket: &Arc<UdpSocket>,
     fb_rx: &mut mpsc::UnboundedReceiver<PunchFeedback>,
     simulate_nat_block: &Arc<AtomicBool>,
     cone_pinholes: Option<&ConePinholes>,
     session_id: [u8; 16],
-    candidates: &[CandidateAddr],
+    base_targets: &[SocketAddr],
     deadline: tokio::time::Instant,
-) -> Option<PunchSuccess> {
-    let mut targets: Vec<SocketAddr> = candidates.iter().map(|c| c.addr).collect();
-    targets.dedup();
+    control: &mut PunchControl,
+) -> PhaseResult {
+    let mut targets: Vec<SocketAddr> = base_targets.to_vec();
 
     let mut sent_nonces: HashMap<u64, Instant> = HashMap::new();
     let mut interval = tokio::time::interval(Duration::from_millis(80));
@@ -362,7 +486,12 @@ async fn run_phase1_direct(
 
     loop {
         tokio::select! {
-            _ = tokio::time::sleep_until(deadline) => return None,
+            biased;
+            _ = wait_punch_cancel(&mut control.cancel_rx) => return PhaseResult::Cancelled,
+            addr = wait_external_quic(&mut control.external_quic_connected) => {
+                return PhaseResult::ExternalQuicConnected(addr);
+            }
+            _ = tokio::time::sleep_until(deadline) => return PhaseResult::TimedOut,
             _ = interval.tick() => {
                 if simulate_nat_block.load(Ordering::Relaxed) {
                     continue;
@@ -378,7 +507,7 @@ async fn run_phase1_direct(
                 }
             }
             maybe_fb = fb_rx.recv() => {
-                let fb = maybe_fb?;
+                let Some(fb) = maybe_fb else { return PhaseResult::TimedOut };
                 match fb {
                     PunchFeedback::PingFrom { src, .. } => {
                         if !targets.contains(&src) {
@@ -398,6 +527,15 @@ async fn run_phase1_direct(
                             .unwrap_or(1)
                             .max(1);
                         if !simulate_nat_block.load(Ordering::Relaxed) {
+                            for _ in 0..2 {
+                                let pong = UdpControlPacket::PunchPong {
+                                    session_id,
+                                    nonce,
+                                    observed_addr: src,
+                                }
+                                .encode();
+                                let _ = socket.send_to(&pong, src).await;
+                            }
                             let keep = UdpControlPacket::PunchPing {
                                 session_id,
                                 nonce: rand::random(),
@@ -405,7 +543,7 @@ async fn run_phase1_direct(
                             .encode();
                             let _ = socket.send_to(&keep, src).await;
                         }
-                        return Some(PunchSuccess {
+                        return PhaseResult::Won(PunchSuccess {
                             peer_addr: src,
                             rtt_ms,
                             winning_socket: None,
@@ -434,11 +572,13 @@ async fn run_multi_socket_opener(
     simulate_nat_block: &Arc<AtomicBool>,
     session_id: [u8; 16],
     peer_addr: SocketAddr,
+    base_targets: &[SocketAddr],
     socket_count: usize,
     deadline: tokio::time::Instant,
     strategy: PunchStrategy,
     send_pong_before_return: bool,
-) -> Option<PunchSuccess> {
+    control: &mut PunchControl,
+) -> PhaseResult {
     let bind_ip = if peer_addr.ip().is_loopback() {
         "127.0.0.1:0"
     } else {
@@ -456,8 +596,16 @@ async fn run_multi_socket_opener(
         }
     }
 
+    if sockets.len() < socket_count {
+        tracing::warn!(
+            "多端口撞洞仅创建了 {}/{} 个 UDP 套接字（可能受系统文件描述符限制）",
+            sockets.len(),
+            socket_count
+        );
+    }
+
     if sockets.is_empty() {
-        return None;
+        return PhaseResult::TimedOut;
     }
 
     let (hit_tx, mut hit_rx) = mpsc::unbounded_channel::<(usize, SocketAddr, u64, bool)>();
@@ -497,13 +645,19 @@ async fn run_multi_socket_opener(
     let mut main_nonces: HashMap<u64, Instant> = HashMap::new();
     let mut eph_nonces: HashMap<u64, Instant> = HashMap::new();
     let mut cursor = 0usize;
+    let mut tick_count: u64 = 0;
     let batch_size = (sockets.len() / 6).clamp(8, 32);
     let mut tick = tokio::time::interval(Duration::from_millis(75));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
-    let winner = loop {
+    let outcome = loop {
         tokio::select! {
-            _ = tokio::time::sleep_until(deadline) => break None,
+            biased;
+            _ = wait_punch_cancel(&mut control.cancel_rx) => break PhaseResult::Cancelled,
+            addr = wait_external_quic(&mut control.external_quic_connected) => {
+                break PhaseResult::ExternalQuicConnected(addr);
+            }
+            _ = tokio::time::sleep_until(deadline) => break PhaseResult::TimedOut,
             _ = tick.tick() => {
                 if simulate_nat_block.load(Ordering::Relaxed) {
                     continue;
@@ -513,6 +667,16 @@ async fn run_multi_socket_opener(
                 main_nonces.insert(m_nonce, Instant::now());
                 let m_pkt = UdpControlPacket::PunchPing { session_id, nonce: m_nonce }.encode();
                 let _ = main_socket.send_to(&m_pkt, peer_addr).await;
+
+                // Periodically keep pinging any additional base candidates (e.g. HostLan).
+                if tick_count % 4 == 0 {
+                    for addr in base_targets {
+                        if *addr != peer_addr {
+                            let _ = main_socket.send_to(&m_pkt, addr).await;
+                        }
+                    }
+                }
+                tick_count = tick_count.wrapping_add(1);
 
                 // Staggered batch across ephemeral sockets.
                 let end = (cursor + batch_size).min(sockets.len());
@@ -538,11 +702,11 @@ async fn run_multi_socket_opener(
                         observed_addr: src,
                     }
                     .encode();
-                    for _ in 0..2 {
+                    for _ in 0..3 {
                         let _ = sock.send_to(&pong, src).await;
                     }
                 }
-                break Some(PunchSuccess {
+                break PhaseResult::Won(PunchSuccess {
                     peer_addr: src,
                     rtt_ms,
                     winning_socket: Some(sock),
@@ -550,7 +714,7 @@ async fn run_multi_socket_opener(
                 });
             }
             maybe_fb = fb_rx.recv() => {
-                let Some(fb) = maybe_fb else { break None };
+                let Some(fb) = maybe_fb else { break PhaseResult::TimedOut };
                 match fb {
                     PunchFeedback::PingFrom { src, .. } => {
                         let nonce: u64 = rand::random();
@@ -564,7 +728,18 @@ async fn run_multi_socket_opener(
                             .map(|t| t.elapsed().as_millis().min(u32::MAX as u128) as u32)
                             .unwrap_or(1)
                             .max(1);
-                        break Some(PunchSuccess {
+                        if !simulate_nat_block.load(Ordering::Relaxed) {
+                            let pong = UdpControlPacket::PunchPong {
+                                session_id,
+                                nonce,
+                                observed_addr: src,
+                            }
+                            .encode();
+                            for _ in 0..2 {
+                                let _ = main_socket.send_to(&pong, src).await;
+                            }
+                        }
+                        break PhaseResult::Won(PunchSuccess {
                             peer_addr: src,
                             rtt_ms,
                             winning_socket: None,
@@ -581,7 +756,7 @@ async fn run_multi_socket_opener(
     recv_tasks.abort_all();
     while recv_tasks.join_next().await.is_some() {}
 
-    winner
+    outcome
 }
 
 /// Cone NAT side: uses its SINGLE `main_socket` (keeping its external NAT mapping fixed!)
@@ -594,20 +769,23 @@ async fn run_single_socket_sprayer<F>(
     cone_pinholes: Option<&ConePinholes>,
     session_id: [u8; 16],
     peer_ip: IpAddr,
+    base_targets: &[SocketAddr],
     ports: Vec<u16>,
     deadline: tokio::time::Instant,
     strategy: PunchStrategy,
+    control: &mut PunchControl,
     on_probed: F,
-) -> Option<PunchSuccess>
+) -> PhaseResult
 where
     F: Fn(usize),
 {
     if ports.is_empty() {
-        return None;
+        return PhaseResult::TimedOut;
     }
 
     let mut sent_nonces: HashMap<u64, Instant> = HashMap::new();
     let mut idx = 0usize;
+    let mut tick_count: u64 = 0;
     let mut probed_total = 0usize;
     let mut last_report = Instant::now();
     // 16 packets per 80ms = ~200 pkt/s (~6 KB/s): fast collision, gentle on NAT/IDS.
@@ -617,7 +795,12 @@ where
 
     loop {
         tokio::select! {
-            _ = tokio::time::sleep_until(deadline) => return None,
+            biased;
+            _ = wait_punch_cancel(&mut control.cancel_rx) => return PhaseResult::Cancelled,
+            addr = wait_external_quic(&mut control.external_quic_connected) => {
+                return PhaseResult::ExternalQuicConnected(addr);
+            }
+            _ = tokio::time::sleep_until(deadline) => return PhaseResult::TimedOut,
             _ = tick.tick() => {
                 if simulate_nat_block.load(Ordering::Relaxed) {
                     continue;
@@ -635,13 +818,27 @@ where
                     let pkt = UdpControlPacket::PunchPing { session_id, nonce }.encode();
                     let _ = main_socket.send_to(&pkt, target).await;
                 }
+                // Keep retrying original advertised base targets (public + HostLan) so Phase 2/3
+                // never abandons a direct or LAN pinhole that simply experienced startup delay.
+                if tick_count % 4 == 0 {
+                    for addr in base_targets {
+                        if let Some(p) = cone_pinholes {
+                            p.lock().unwrap().insert(*addr);
+                        }
+                        let nonce: u64 = rand::random();
+                        sent_nonces.insert(nonce, Instant::now());
+                        let pkt = UdpControlPacket::PunchPing { session_id, nonce }.encode();
+                        let _ = main_socket.send_to(&pkt, addr).await;
+                    }
+                }
+                tick_count = tick_count.wrapping_add(1);
                 if last_report.elapsed() >= Duration::from_millis(1_100) {
                     on_probed(probed_total);
                     last_report = Instant::now();
                 }
             }
             maybe_fb = fb_rx.recv() => {
-                let fb = maybe_fb?;
+                let Some(fb) = maybe_fb else { return PhaseResult::TimedOut };
                 match fb {
                     PunchFeedback::PingFrom { src, .. } => {
                         // Peer reached us directly through our open NAT pinhole!
@@ -657,7 +854,24 @@ where
                             .map(|t| t.elapsed().as_millis().min(u32::MAX as u128) as u32)
                             .unwrap_or(1)
                             .max(1);
-                        return Some(PunchSuccess {
+                        if !simulate_nat_block.load(Ordering::Relaxed) {
+                            for _ in 0..2 {
+                                let pong = UdpControlPacket::PunchPong {
+                                    session_id,
+                                    nonce,
+                                    observed_addr: src,
+                                }
+                                .encode();
+                                let _ = main_socket.send_to(&pong, src).await;
+                            }
+                            let keep = UdpControlPacket::PunchPing {
+                                session_id,
+                                nonce: rand::random(),
+                            }
+                            .encode();
+                            let _ = main_socket.send_to(&keep, src).await;
+                        }
+                        return PhaseResult::Won(PunchSuccess {
                             peer_addr: src,
                             rtt_ms,
                             winning_socket: None,
@@ -673,6 +887,9 @@ where
 /// Build nearby ports around `base_port` for Sequential Symmetric NAT prediction.
 fn build_sequential_prediction_ports(base_port: u16, peer_nat: NatType) -> Vec<u16> {
     let mut ports = Vec::with_capacity(96);
+    if base_port >= 1024 {
+        ports.push(base_port);
+    }
     let step_hint = match peer_nat {
         NatType::SymmetricSequential { delta } if delta != 0 => Some(delta),
         _ => None,
@@ -755,4 +972,24 @@ fn schedule_session_cleanup(sessions: PunchSessionMap, session_id: [u8; 16]) {
         tokio::time::sleep(Duration::from_millis(1_000)).await;
         sessions.lock().await.remove(&session_id);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_sequential_prediction_ports_includes_base_port_first() {
+        let ports = build_sequential_prediction_ports(
+            42000,
+            NatType::SymmetricSequential { delta: 2 },
+        );
+        assert_eq!(ports.first().copied(), Some(42000));
+        assert!(ports.contains(&42002));
+        assert!(ports.contains(&42001));
+        assert!(ports.contains(&41999));
+
+        let cone_ports = build_sequential_prediction_ports(50000, NatType::Cone);
+        assert_eq!(cone_ports.first().copied(), Some(50000));
+    }
 }

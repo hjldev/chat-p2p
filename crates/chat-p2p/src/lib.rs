@@ -11,15 +11,15 @@ use chat_protocol::{
 };
 use mux_socket::MuxUdpSocket;
 use punch::{
-    PunchFeedback, PunchParams, PunchSessionMap, PunchStrategy, PunchSuccess,
-    run_progressive_hole_punch,
+    PunchControl, PunchFeedback, PunchParams, PunchSessionMap, PunchStrategy, PunchSuccess,
+    run_progressive_hole_punch_with_control,
 };
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 use stun::{DiscoveryResult, Rfc5389WaiterMap, StunWaiterMap, gather_candidates_and_nat};
 use tokio::net::UdpSocket;
 use tokio::sync::{Mutex, RwLock, mpsc, oneshot, watch};
@@ -50,6 +50,11 @@ pub enum P2pEvent {
         peer_addr: SocketAddr,
         rtt_ms: u32,
         strategy: PunchStrategy,
+    },
+    /// A cached persistent direct P2P QUIC link was closed or lost.
+    DirectLinkClosed {
+        peer_user_id: String,
+        reason: String,
     },
     /// Incoming file transfer offer received over a VERIFIED direct P2P QUIC connection.
     IncomingFileOffer {
@@ -99,6 +104,41 @@ pub enum P2pEvent {
     },
 }
 
+/// Reason why `send_file_on_existing_link` did not send over a cached connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExistingLinkUnavailable {
+    NoLiveLink,
+    Cancelled,
+}
+
+struct EphemeralEndpointGuard {
+    endpoint: quinn::Endpoint,
+    ctrl_handle: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for EphemeralEndpointGuard {
+    fn drop(&mut self) {
+        self.endpoint.close(0u32.into(), b"link-closed");
+        self.ctrl_handle.abort();
+    }
+}
+
+#[derive(Clone)]
+struct PeerDirectLink {
+    conn: quinn::Connection,
+    peer_addr: SocketAddr,
+    rtt_ms: u32,
+    strategy: PunchStrategy,
+    _ephemeral_guard: Option<Arc<EphemeralEndpointGuard>>,
+}
+
+struct ExpectedPeerSession {
+    peer_user_id: String,
+    strategy: Option<PunchStrategy>,
+    rtt_ms: Option<u32>,
+    quic_connected_tx: Option<oneshot::Sender<SocketAddr>>,
+}
+
 /// Reusable P2P NAT hole-punching + QUIC direct transfer engine.
 #[derive(Clone)]
 pub struct P2pEngine {
@@ -126,6 +166,14 @@ struct P2pInner {
     transfer_cancels: Mutex<HashMap<String, watch::Sender<bool>>>,
     /// Transfer IDs cancelled before their active transfer loop registered a channel.
     cancelled_transfers: Mutex<HashSet<String>>,
+    /// Persistent verified direct QUIC connections keyed by `peer_user_id`.
+    /// Sync mutex so lookups/updates never block across `.await`.
+    peer_links: std::sync::Mutex<HashMap<String, PeerDirectLink>>,
+    /// Expected incoming responder sessions keyed by `session_id`.
+    expected_sessions: Mutex<HashMap<String, ExpectedPeerSession>>,
+    /// Per-peer active responder punch cancellation handles `(punch_gen, cancel_tx)`.
+    responder_punch_cancels: Mutex<HashMap<String, (u64, oneshot::Sender<()>)>>,
+    next_punch_gen: AtomicU64,
 }
 
 impl P2pEngine {
@@ -196,6 +244,10 @@ impl P2pEngine {
             incoming_decisions: Mutex::new(HashMap::new()),
             transfer_cancels: Mutex::new(HashMap::new()),
             cancelled_transfers: Mutex::new(HashSet::new()),
+            peer_links: std::sync::Mutex::new(HashMap::new()),
+            expected_sessions: Mutex::new(HashMap::new()),
+            responder_punch_cancels: Mutex::new(HashMap::new()),
+            next_punch_gen: AtomicU64::new(1),
         });
 
         let engine = Self { inner };
@@ -241,10 +293,123 @@ impl P2pEngine {
         self.inner
             .simulate_nat_block
             .store(blocked, Ordering::Relaxed);
+        if blocked {
+            self.close_all_peer_links_with_reason("已模拟网络阻断");
+        }
     }
 
     pub fn is_simulate_nat_block(&self) -> bool {
         self.inner.simulate_nat_block.load(Ordering::Relaxed)
+    }
+
+    /// Returns `true` if a live persistent direct QUIC connection is currently cached for `peer_user_id`.
+    pub fn has_live_peer_link(&self, peer_user_id: &str) -> bool {
+        if self.is_simulate_nat_block() {
+            return false;
+        }
+        let guard = self.inner.peer_links.lock().unwrap();
+        guard
+            .get(peer_user_id)
+            .is_some_and(|link| link.conn.close_reason().is_none())
+    }
+
+    /// Close and evict the cached persistent direct QUIC link for `peer_user_id`.
+    pub fn close_peer_link(&self, peer_user_id: &str) {
+        let removed = self.inner.peer_links.lock().unwrap().remove(peer_user_id);
+        if let Some(link) = removed {
+            link.conn.close(0u32.into(), b"peer-offline");
+            let _ = self.inner.event_tx.send(P2pEvent::DirectLinkClosed {
+                peer_user_id: peer_user_id.to_string(),
+                reason: "连接已关闭".to_string(),
+            });
+        }
+    }
+
+    /// Close and evict all cached persistent direct QUIC links.
+    pub fn close_all_peer_links(&self) {
+        self.close_all_peer_links_with_reason("连接已重置");
+    }
+
+    fn close_all_peer_links_with_reason(&self, reason: &str) {
+        let drained: Vec<(String, PeerDirectLink)> =
+            self.inner.peer_links.lock().unwrap().drain().collect();
+        for (peer_user_id, link) in drained {
+            link.conn.close(0u32.into(), b"reset");
+            let _ = self.inner.event_tx.send(P2pEvent::DirectLinkClosed {
+                peer_user_id,
+                reason: reason.to_string(),
+            });
+        }
+    }
+
+    /// Verify that the cached direct QUIC link for `peer_user_id` is still alive with a lightweight
+    /// `Probe` -> `ProbeOk` stream round-trip. Evicts the link if broken or timed out.
+    pub async fn verify_peer_link(
+        &self,
+        peer_user_id: &str,
+        timeout: Duration,
+    ) -> Option<(SocketAddr, u32, PunchStrategy)> {
+        if self.is_simulate_nat_block() {
+            return None;
+        }
+        let link = {
+            let guard = self.inner.peer_links.lock().unwrap();
+            let entry = guard.get(peer_user_id)?;
+            if entry.conn.close_reason().is_some() {
+                drop(guard);
+                unregister_peer_link_if_same(
+                    &self.inner,
+                    peer_user_id,
+                    0,
+                    "连接已断开".to_string(),
+                    true,
+                );
+                return None;
+            }
+            entry.clone()
+        };
+
+        let stable_id = link.conn.stable_id();
+        let started = Instant::now();
+        let probe_res: Result<DirectStreamReply> = tokio::time::timeout(timeout, async {
+            let (mut send, mut recv) = link.conn.open_bi().await?;
+            write_json_frame(
+                &mut send,
+                &DirectStreamHeader::Probe {
+                    session_id: uuid::Uuid::new_v4().to_string(),
+                },
+            )
+            .await?;
+            send.finish().ok();
+            read_json_frame(&mut recv).await
+        })
+        .await
+        .map_err(|_| anyhow!("probe timeout"))
+        .and_then(|r| r);
+
+        match probe_res {
+            Ok(DirectStreamReply::ProbeOk) => {
+                let rtt_ms = started.elapsed().as_millis().min(u32::MAX as u128).max(1) as u32;
+                let mut guard = self.inner.peer_links.lock().unwrap();
+                if let Some(entry) = guard.get_mut(peer_user_id) {
+                    if entry.conn.stable_id() == stable_id {
+                        entry.rtt_ms = rtt_ms;
+                    }
+                }
+                Some((link.peer_addr, rtt_ms, link.strategy))
+            }
+            _ => {
+                link.conn.close(0u32.into(), b"probe-failed");
+                unregister_peer_link_if_same(
+                    &self.inner,
+                    peer_user_id,
+                    stable_id,
+                    "直连探测无响应".to_string(),
+                    false,
+                );
+                None
+            }
+        }
     }
 
     /// Discover our STUN reflexive public address, NAT type, and local LAN/loopback candidates.
@@ -297,12 +462,23 @@ impl P2pEngine {
         peer_user_id: String,
         params: PunchParams,
     ) -> Result<PunchSuccess, String> {
+        self.punch_hole_progressive_with_control(peer_user_id, params, PunchControl::default())
+            .await
+    }
+
+    async fn punch_hole_progressive_with_control(
+        &self,
+        peer_user_id: String,
+        params: PunchParams,
+        control: PunchControl,
+    ) -> Result<PunchSuccess, String> {
         let event_tx = self.inner.event_tx.clone();
-        run_progressive_hole_punch(
+        run_progressive_hole_punch_with_control(
             self.inner.socket.clone(),
             self.inner.punch_sessions.clone(),
             self.inner.simulate_nat_block.clone(),
             params,
+            control,
             move |stage| {
                 let _ = event_tx.send(P2pEvent::PunchProgress {
                     peer_user_id: peer_user_id.clone(),
@@ -344,47 +520,109 @@ impl P2pEngine {
         peer_user_id: String,
         params: PunchParams,
     ) -> Result<PunchSuccess, String> {
-        let sid_bytes = session_id_to_bytes(&params.session_id);
-        let punched = self.punch_hole_progressive(peer_user_id, params).await?;
+        let session_id = params.session_id.clone();
+        let sid_bytes = session_id_to_bytes(&session_id);
+
+        let punch_gen = self.inner.next_punch_gen.fetch_add(1, Ordering::Relaxed);
+        let cancel_rx = if !peer_user_id.is_empty() {
+            let (tx, rx) = oneshot::channel();
+            let prev = self
+                .inner
+                .responder_punch_cancels
+                .lock()
+                .await
+                .insert(peer_user_id.clone(), (punch_gen, tx));
+            if let Some((_, old_tx)) = prev {
+                let _ = old_tx.send(());
+            }
+            Some(rx)
+        } else {
+            None
+        };
+
+        let (quic_connected_tx, quic_connected_rx) = oneshot::channel();
+        {
+            self.inner.expected_sessions.lock().await.insert(
+                session_id.clone(),
+                ExpectedPeerSession {
+                    peer_user_id: peer_user_id.clone(),
+                    strategy: None,
+                    rtt_ms: None,
+                    quic_connected_tx: Some(quic_connected_tx),
+                },
+            );
+        }
+        {
+            let inner_cleanup = self.inner.clone();
+            let sid_cleanup = session_id.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                inner_cleanup.expected_sessions.lock().await.remove(&sid_cleanup);
+            });
+        }
+
+        let control = PunchControl {
+            external_quic_connected: Some(quic_connected_rx),
+            cancel_rx,
+        };
+        let punch_res = self
+            .punch_hole_progressive_with_control(peer_user_id.clone(), params, control)
+            .await;
+
+        if !peer_user_id.is_empty() {
+            let mut cancels = self.inner.responder_punch_cancels.lock().await;
+            if cancels
+                .get(&peer_user_id)
+                .is_some_and(|(g, _)| *g == punch_gen)
+            {
+                cancels.remove(&peer_user_id);
+            }
+        }
+
+        let punched = punch_res?;
+
+        let already_quic_connected = {
+            let mut sessions = self.inner.expected_sessions.lock().await;
+            if let Some(expected) = sessions.get_mut(&session_id) {
+                expected.strategy = Some(punched.strategy);
+                expected.rtt_ms = Some(punched.rtt_ms);
+                expected.quic_connected_tx.is_none()
+            } else {
+                false
+            }
+        };
+
+        // If QUIC already arrived on the main socket while punching, update the cached link metadata
+        // with the winning strategy/RTT from this punch run.
+        if already_quic_connected && !peer_user_id.is_empty() {
+            let mut links = self.inner.peer_links.lock().unwrap();
+            if let Some(entry) = links.get_mut(&peer_user_id) {
+                if entry.conn.close_reason().is_none() {
+                    entry.strategy = punched.strategy;
+                    entry.rtt_ms = punched.rtt_ms;
+                }
+            }
+        }
 
         if let Some(win_sock) = punched.winning_socket.clone() {
             // Attach a session QUIC acceptor BEFORE notifying peer with PunchPong!
             let (ep, ctrl_handle) = self
                 .create_ephemeral_quic_endpoint(win_sock.clone())
                 .map_err(|e| format!("在命中端口上初始化 QUIC 服务端失败: {e}"))?;
-
-            let inner = self.inner.clone();
-            tokio::spawn(async move {
-                let accept_res = tokio::time::timeout(Duration::from_secs(15), ep.accept()).await;
-                if let Ok(Some(incoming)) = accept_res {
-                    if let Ok(conn) = incoming.await {
-                        let peer_addr = conn.remote_address();
-                        while let Ok((send, recv)) = conn.accept_bi().await {
-                            let inner_stream = inner.clone();
-                            let conn_stream = conn.clone();
-                            tokio::spawn(async move {
-                                handle_incoming_stream(
-                                    inner_stream,
-                                    conn_stream,
-                                    peer_addr,
-                                    send,
-                                    recv,
-                                )
-                                .await;
-                            });
-                        }
-                    }
-                }
-                // Keep endpoint alive briefly for final close frames, then clean up.
-                tokio::time::sleep(Duration::from_secs(2)).await;
-                ep.close(0u32.into(), b"session-end");
-                ctrl_handle.abort();
+            let ep_guard = Arc::new(EphemeralEndpointGuard {
+                endpoint: ep,
+                ctrl_handle,
             });
 
-            // Now send 4 staggered PunchPongs from the winning socket so the dialer starts QUIC!
+            // Send staggered PunchPongs from the winning socket so the dialer starts QUIC
+            // reliably even under packet loss; aborted once `ep.accept()` returns a connection.
             let peer_addr = punched.peer_addr;
-            tokio::spawn(async move {
-                for i in 0..4 {
+            let pong_task = tokio::spawn(async move {
+                let delays = [0u64, 35, 35, 40, 50, 60, 80, 120];
+                for delay_ms in delays {
+                    if delay_ms > 0 {
+                        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                    }
                     let pong = UdpControlPacket::PunchPong {
                         session_id: sid_bytes,
                         nonce: rand::random(),
@@ -392,17 +630,32 @@ impl P2pEngine {
                     }
                     .encode();
                     let _ = win_sock.send_to(&pong, peer_addr).await;
-                    if i < 3 {
-                        tokio::time::sleep(Duration::from_millis(35)).await;
-                    }
                 }
             });
-        } else {
-            // Main socket won; send a couple confirming PunchPongs just in case.
+
+            let inner = self.inner.clone();
+            tokio::spawn(async move {
+                let accept_res =
+                    tokio::time::timeout(Duration::from_secs(15), ep_guard.endpoint.accept()).await;
+                pong_task.abort();
+                if let Ok(Some(incoming)) = accept_res {
+                    if let Ok(conn) = incoming.await {
+                        run_connection_loop(inner, conn, None, Some(ep_guard)).await;
+                        return;
+                    }
+                }
+                // Drop `ep_guard` when accept timed out or failed so socket & task clean up.
+                drop(ep_guard);
+            });
+        } else if !already_quic_connected {
+            // Main socket won and QUIC hasn't arrived yet; send 3 staggered confirming PunchPongs.
             let main_sock = self.inner.socket.clone();
             let peer_addr = punched.peer_addr;
             tokio::spawn(async move {
-                for i in 0..2 {
+                for delay_ms in [0u64, 35, 80] {
+                    if delay_ms > 0 {
+                        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                    }
                     let pong = UdpControlPacket::PunchPong {
                         session_id: sid_bytes,
                         nonce: rand::random(),
@@ -410,9 +663,6 @@ impl P2pEngine {
                     }
                     .encode();
                     let _ = main_sock.send_to(&pong, peer_addr).await;
-                    if i == 0 {
-                        tokio::time::sleep(Duration::from_millis(35)).await;
-                    }
                 }
             });
         }
@@ -583,22 +833,66 @@ impl P2pEngine {
         .map_err(|e| format!("发送直连探测帧失败: {e}"))?;
         send.finish().ok();
 
-        let reply: DirectStreamReply = tokio::time::timeout(
+        let reply: DirectStreamReply = match tokio::time::timeout(
             Duration::from_secs(4),
             read_json_frame(&mut recv),
         )
         .await
-        .map_err(|_| "等待对方直连探测确认超时".to_string())?
-        .map_err(|e| format!("解析直连探测响应失败: {e}"))?;
-
-        conn.close(0u32.into(), b"probe-ok");
-        if let Some((ep, ctrl)) = ephemeral_guard {
-            ep.close(0u32.into(), b"probe-ok");
-            ctrl.abort();
-        }
+        {
+            Ok(Ok(r)) => r,
+            Ok(Err(e)) => {
+                conn.close(0u32.into(), b"probe-err");
+                if let Some((ep, ctrl)) = ephemeral_guard {
+                    ep.close(0u32.into(), b"probe-err");
+                    ctrl.abort();
+                }
+                return Err(format!("解析直连探测响应失败: {e}"));
+            }
+            Err(_) => {
+                conn.close(0u32.into(), b"probe-timeout");
+                if let Some((ep, ctrl)) = ephemeral_guard {
+                    ep.close(0u32.into(), b"probe-timeout");
+                    ctrl.abort();
+                }
+                return Err("等待对方直连探测确认超时".to_string());
+            }
+        };
 
         match reply {
             DirectStreamReply::ProbeOk => {
+                // Keep the verified QUIC connection alive in `peer_links` and accept reverse streams!
+                let ep_guard = ephemeral_guard.map(|(endpoint, ctrl_handle)| {
+                    Arc::new(EphemeralEndpointGuard {
+                        endpoint,
+                        ctrl_handle,
+                    })
+                });
+                let inner_loop = self.inner.clone();
+                let conn_loop = conn.clone();
+                let peer_uid_loop = peer_user_id.clone();
+                let strategy = punched.strategy;
+                let rtt_ms = punched.rtt_ms;
+                register_peer_link(
+                    &self.inner,
+                    peer_user_id.clone(),
+                    PeerDirectLink {
+                        conn,
+                        peer_addr: punched.peer_addr,
+                        rtt_ms,
+                        strategy,
+                        _ephemeral_guard: ep_guard.clone(),
+                    },
+                );
+                tokio::spawn(async move {
+                    run_connection_loop(
+                        inner_loop,
+                        conn_loop,
+                        Some((peer_uid_loop, strategy, rtt_ms)),
+                        ep_guard,
+                    )
+                    .await;
+                });
+
                 let _ = self.inner.event_tx.send(P2pEvent::DirectLinkEstablished {
                     session_id,
                     peer_user_id,
@@ -608,8 +902,95 @@ impl P2pEngine {
                 });
                 Ok(punched)
             }
-            _ => Err("对方未确认直连探测".to_string()),
+            _ => {
+                conn.close(0u32.into(), b"probe-bad-reply");
+                if let Some((ep, ctrl)) = ephemeral_guard {
+                    ep.close(0u32.into(), b"probe-bad-reply");
+                    ctrl.abort();
+                }
+                Err("对方未确认直连探测".to_string())
+            }
         }
+    }
+
+    /// Reuse an already-established persistent direct QUIC link to send a file without
+    /// re-running STUN, signaling, or NAT hole punching.
+    ///
+    /// Returns `Err(ExistingLinkUnavailable::NoLiveLink)` (without emitting `TransferFailed`)
+    /// if no live link exists or the quick pre-flight probe fails, so callers can seamlessly
+    /// fall back to full hole punching using the same `transfer_id`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn send_file_on_existing_link(
+        &self,
+        transfer_id: String,
+        from_user_id: String,
+        peer_user_id: String,
+        file_path: PathBuf,
+        file_name: String,
+        file_size: u64,
+        file_sha256: String,
+        verify_timeout: Duration,
+    ) -> std::result::Result<(), ExistingLinkUnavailable> {
+        let mut cancel_rx = self.register_transfer_cancel(&transfer_id).await;
+        if *cancel_rx.borrow() {
+            self.clear_transfer_cancel(&transfer_id).await;
+            let _ = self.inner.event_tx.send(P2pEvent::TransferCancelled {
+                transfer_id,
+                peer_user_id,
+                reason: "已取消发送".to_string(),
+            });
+            return Err(ExistingLinkUnavailable::Cancelled);
+        }
+
+        let verified = tokio::select! {
+            biased;
+            _ = wait_cancelled(&mut cancel_rx) => {
+                self.clear_transfer_cancel(&transfer_id).await;
+                let _ = self.inner.event_tx.send(P2pEvent::TransferCancelled {
+                    transfer_id,
+                    peer_user_id,
+                    reason: "已取消发送".to_string(),
+                });
+                return Err(ExistingLinkUnavailable::Cancelled);
+            }
+            res = self.verify_peer_link(&peer_user_id, verify_timeout) => res,
+        };
+
+        let Some((peer_addr, rtt_ms, strategy)) = verified else {
+            return Err(ExistingLinkUnavailable::NoLiveLink);
+        };
+
+        let conn = {
+            let guard = self.inner.peer_links.lock().unwrap();
+            match guard.get(&peer_user_id) {
+                Some(link) if link.conn.close_reason().is_none() => link.conn.clone(),
+                _ => return Err(ExistingLinkUnavailable::NoLiveLink),
+            }
+        };
+
+        let session_id = uuid::Uuid::new_v4().to_string();
+        let _ = self.inner.event_tx.send(P2pEvent::DirectLinkEstablished {
+            session_id: session_id.clone(),
+            peer_user_id: peer_user_id.clone(),
+            peer_addr,
+            rtt_ms,
+            strategy,
+        });
+
+        self.transfer_file_over_connection(
+            conn,
+            session_id,
+            transfer_id,
+            from_user_id,
+            peer_user_id,
+            file_path,
+            file_name,
+            file_size,
+            file_sha256,
+            cancel_rx,
+        )
+        .await;
+        Ok(())
     }
 
     /// Execute the sender side of a P2P direct file transfer:
@@ -669,9 +1050,38 @@ impl P2pEngine {
         file_size: u64,
         file_sha256: String,
     ) {
-        let cancel_code = quinn::VarInt::from_u32(QUIC_CANCEL_CODE);
+        self.send_file_direct_with_ready(
+            transfer_id,
+            from_user_id,
+            peer_user_id,
+            params,
+            peer_cert_sha256,
+            file_path,
+            file_name,
+            file_size,
+            file_sha256,
+            None,
+        )
+        .await;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn send_file_direct_with_ready(
+        &self,
+        transfer_id: String,
+        from_user_id: String,
+        peer_user_id: String,
+        params: PunchParams,
+        peer_cert_sha256: String,
+        file_path: PathBuf,
+        file_name: String,
+        file_size: u64,
+        file_sha256: String,
+        on_link_ready: Option<oneshot::Sender<()>>,
+    ) {
         let mut cancel_rx = self.register_transfer_cancel(&transfer_id).await;
         if *cancel_rx.borrow() {
+            drop(on_link_ready);
             self.clear_transfer_cancel(&transfer_id).await;
             let _ = self.inner.event_tx.send(P2pEvent::TransferCancelled {
                 transfer_id,
@@ -685,6 +1095,7 @@ impl P2pEngine {
         let punched = tokio::select! {
             biased;
             _ = wait_cancelled(&mut cancel_rx) => {
+                drop(on_link_ready);
                 self.clear_transfer_cancel(&transfer_id).await;
                 let _ = self.inner.event_tx.send(P2pEvent::TransferCancelled {
                     transfer_id,
@@ -696,6 +1107,7 @@ impl P2pEngine {
             res = self.punch_hole_progressive(peer_user_id.clone(), params) => match res {
                 Ok(p) => p,
                 Err(reason) => {
+                    drop(on_link_ready);
                     self.clear_transfer_cancel(&transfer_id).await;
                     let _ = self.inner.event_tx.send(P2pEvent::TransferFailed {
                         transfer_id,
@@ -710,6 +1122,7 @@ impl P2pEngine {
         let (conn, ephemeral_guard) = tokio::select! {
             biased;
             _ = wait_cancelled(&mut cancel_rx) => {
+                drop(on_link_ready);
                 self.clear_transfer_cancel(&transfer_id).await;
                 let _ = self.inner.event_tx.send(P2pEvent::TransferCancelled {
                     transfer_id,
@@ -721,6 +1134,7 @@ impl P2pEngine {
             res = self.connect_direct_quic_on(&punched, &peer_cert_sha256, Duration::from_secs(5)) => match res {
                 Ok(c) => c,
                 Err(e) => {
+                    drop(on_link_ready);
                     self.clear_transfer_cancel(&transfer_id).await;
                     let _ = self.inner.event_tx.send(P2pEvent::TransferFailed {
                         transfer_id,
@@ -732,35 +1146,46 @@ impl P2pEngine {
             }
         };
 
-        let finish_cleanup = |conn: quinn::Connection,
-                              ep_guard: Option<(quinn::Endpoint, tokio::task::JoinHandle<()>)>,
-                              code: quinn::VarInt,
-                              reason: &'static [u8]| {
-            conn.close(code, reason);
-            if let Some((ep, ctrl)) = ep_guard {
-                ep.close(code, reason);
-                ctrl.abort();
-            }
-        };
+        // Register persistent connection immediately (even before checking cancel) and start
+        // accepting reverse-direction streams from the peer.
+        let ep_guard = ephemeral_guard.map(|(endpoint, ctrl_handle)| {
+            Arc::new(EphemeralEndpointGuard {
+                endpoint,
+                ctrl_handle,
+            })
+        });
+        let inner_loop = self.inner.clone();
+        let conn_loop = conn.clone();
+        let peer_uid_loop = peer_user_id.clone();
+        let strategy = punched.strategy;
+        let rtt_ms = punched.rtt_ms;
+        // Register synchronously before releasing `on_link_ready` so waiters immediately see `has_live_peer_link == true`.
+        register_peer_link(
+            &self.inner,
+            peer_user_id.clone(),
+            PeerDirectLink {
+                conn: conn.clone(),
+                peer_addr: punched.peer_addr,
+                rtt_ms,
+                strategy,
+                _ephemeral_guard: ep_guard.clone(),
+            },
+        );
+        tokio::spawn(async move {
+            run_connection_loop(
+                inner_loop,
+                conn_loop,
+                Some((peer_uid_loop, strategy, rtt_ms)),
+                ep_guard,
+            )
+            .await;
+        });
 
-        // For local cancellation after sending reliable `RESET_STREAM` / `STOP_SENDING` frames,
-        // keep the connection alive briefly (up to 300ms) so QUIC reliably delivers the cancel
-        // error code to the peer without triggering a racey Stateless Reset on in-flight packets.
-        let finish_cancel_graceful =
-            |conn: quinn::Connection,
-             ep_guard: Option<(quinn::Endpoint, tokio::task::JoinHandle<()>)>| {
-                tokio::spawn(async move {
-                    let _ = tokio::time::timeout(Duration::from_millis(300), conn.closed()).await;
-                    conn.close(cancel_code, b"cancelled");
-                    if let Some((ep, ctrl)) = ep_guard {
-                        ep.close(cancel_code, b"cancelled");
-                        ctrl.abort();
-                    }
-                });
-            };
+        if let Some(tx) = on_link_ready {
+            let _ = tx.send(());
+        }
 
         if *cancel_rx.borrow() {
-            finish_cleanup(conn, ephemeral_guard, cancel_code, b"cancelled");
             self.clear_transfer_cancel(&transfer_id).await;
             let _ = self.inner.event_tx.send(P2pEvent::TransferCancelled {
                 transfer_id,
@@ -778,16 +1203,52 @@ impl P2pEngine {
             strategy: punched.strategy,
         });
 
+        self.transfer_file_over_connection(
+            conn,
+            session_id,
+            transfer_id,
+            from_user_id,
+            peer_user_id,
+            file_path,
+            file_name,
+            file_size,
+            file_sha256,
+            cancel_rx,
+        )
+        .await;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn transfer_file_over_connection(
+        &self,
+        conn: quinn::Connection,
+        session_id: String,
+        transfer_id: String,
+        from_user_id: String,
+        peer_user_id: String,
+        file_path: PathBuf,
+        file_name: String,
+        file_size: u64,
+        file_sha256: String,
+        mut cancel_rx: watch::Receiver<bool>,
+    ) {
+        let cancel_code = quinn::VarInt::from_u32(QUIC_CANCEL_CODE);
+        let evict_if_dead = |inner: &Arc<P2pInner>, peer_uid: &str, c: &quinn::Connection, why: &str| {
+            if c.close_reason().is_some() {
+                unregister_peer_link_if_same(inner, peer_uid, c.stable_id(), why.to_string(), false);
+            }
+        };
+
         let (mut send, mut recv) = match conn.open_bi().await {
             Ok(s) => s,
             Err(e) => {
                 self.clear_transfer_cancel(&transfer_id).await;
+                evict_if_dead(&self.inner, &peer_user_id, &conn, "连接已断开");
                 let _ = self.inner.event_tx.send(P2pEvent::TransferFailed {
                     transfer_id,
                     peer_user_id,
                     reason: format!("创建 QUIC 文件流失败: {e}"),
                 });
-                finish_cleanup(conn, ephemeral_guard, 0u32.into(), b"open-err");
                 return;
             }
         };
@@ -806,7 +1267,6 @@ impl P2pEngine {
             _ = wait_cancelled(&mut cancel_rx) => {
                 let _ = send.reset(cancel_code);
                 let _ = recv.stop(cancel_code);
-                finish_cancel_graceful(conn, ephemeral_guard);
                 self.clear_transfer_cancel(&transfer_id).await;
                 let _ = self.inner.event_tx.send(P2pEvent::TransferCancelled {
                     transfer_id,
@@ -819,12 +1279,12 @@ impl P2pEngine {
         };
         if let Err(e) = offer_res {
             self.clear_transfer_cancel(&transfer_id).await;
+            evict_if_dead(&self.inner, &peer_user_id, &conn, "连接已断开");
             let _ = self.inner.event_tx.send(P2pEvent::TransferFailed {
                 transfer_id,
                 peer_user_id,
                 reason: format!("发送文件元数据失败: {e}"),
             });
-            finish_cleanup(conn, ephemeral_guard, 0u32.into(), b"hdr-err");
             return;
         }
 
@@ -834,7 +1294,6 @@ impl P2pEngine {
             _ = wait_cancelled(&mut cancel_rx) => {
                 let _ = send.reset(cancel_code);
                 let _ = recv.stop(cancel_code);
-                finish_cancel_graceful(conn, ephemeral_guard);
                 self.clear_transfer_cancel(&transfer_id).await;
                 let _ = self.inner.event_tx.send(P2pEvent::TransferCancelled {
                     transfer_id,
@@ -849,7 +1308,6 @@ impl P2pEngine {
             ) => match res {
                 Ok(Ok(r)) => r,
                 Ok(Err(e)) if is_peer_cancel_error(&e) => {
-                    finish_cleanup(conn, ephemeral_guard, cancel_code, b"peer-cancelled");
                     self.clear_transfer_cancel(&transfer_id).await;
                     let _ = self.inner.event_tx.send(P2pEvent::TransferCancelled {
                         transfer_id,
@@ -860,22 +1318,23 @@ impl P2pEngine {
                 }
                 Ok(Err(e)) => {
                     self.clear_transfer_cancel(&transfer_id).await;
+                    evict_if_dead(&self.inner, &peer_user_id, &conn, "连接已断开");
                     let _ = self.inner.event_tx.send(P2pEvent::TransferFailed {
                         transfer_id,
                         peer_user_id,
                         reason: format!("等待对方确认时连接中断: {e}"),
                     });
-                    finish_cleanup(conn, ephemeral_guard, 0u32.into(), b"reply-err");
                     return;
                 }
                 Err(_) => {
+                    let _ = send.reset(cancel_code);
+                    let _ = recv.stop(cancel_code);
                     self.clear_transfer_cancel(&transfer_id).await;
                     let _ = self.inner.event_tx.send(P2pEvent::TransferFailed {
                         transfer_id,
                         peer_user_id,
                         reason: "对方长时间未响应文件接收请求，传输已取消".to_string(),
                     });
-                    finish_cleanup(conn, ephemeral_guard, 0u32.into(), b"timeout");
                     return;
                 }
             }
@@ -895,7 +1354,6 @@ impl P2pEngine {
                     peer_user_id,
                     reason,
                 });
-                finish_cleanup(conn, ephemeral_guard, 0u32.into(), b"rejected");
                 return;
             }
             DirectStreamReply::ProbeOk => {
@@ -905,7 +1363,6 @@ impl P2pEngine {
                     peer_user_id,
                     reason: "协议响应不匹配".to_string(),
                 });
-                finish_cleanup(conn, ephemeral_guard, 0u32.into(), b"proto-err");
                 return;
             }
         }
@@ -940,7 +1397,6 @@ impl P2pEngine {
                         peer_user_id,
                         reason: "已取消发送".to_string(),
                     });
-                    finish_cancel_graceful(conn, ephemeral_guard);
                 }
                 StreamTransferError::PeerCancelled => {
                     let _ = self.inner.event_tx.send(P2pEvent::TransferCancelled {
@@ -948,15 +1404,14 @@ impl P2pEngine {
                         peer_user_id,
                         reason: "对方已取消接收".to_string(),
                     });
-                    finish_cleanup(conn, ephemeral_guard, cancel_code, b"peer-cancelled");
                 }
                 StreamTransferError::Failed(e) => {
+                    evict_if_dead(&self.inner, &peer_user_id, &conn, "连接已断开");
                     let _ = self.inner.event_tx.send(P2pEvent::TransferFailed {
                         transfer_id,
                         peer_user_id,
                         reason: format!("直连发送文件中断: {e}"),
                     });
-                    finish_cleanup(conn, ephemeral_guard, 0u32.into(), b"stream-err");
                 }
             }
             return;
@@ -973,7 +1428,6 @@ impl P2pEngine {
                     peer_user_id,
                     reason: "已取消发送".to_string(),
                 });
-                finish_cancel_graceful(conn, ephemeral_guard);
             }
             ack_res = tokio::time::timeout(
                 Duration::from_secs(30),
@@ -986,7 +1440,6 @@ impl P2pEngine {
                             peer_user_id,
                             saved_path: None,
                         });
-                        finish_cleanup(conn, ephemeral_guard, 0u32.into(), b"done");
                     }
                     Ok(Ok(ack)) => {
                         let _ = self.inner.event_tx.send(P2pEvent::TransferFailed {
@@ -994,7 +1447,6 @@ impl P2pEngine {
                             peer_user_id,
                             reason: format!("对方文件校验失败: {}", ack.message),
                         });
-                        finish_cleanup(conn, ephemeral_guard, 0u32.into(), b"verify-err");
                     }
                     Ok(Err(e)) if is_peer_cancel_error(&e) => {
                         let _ = self.inner.event_tx.send(P2pEvent::TransferCancelled {
@@ -1002,15 +1454,14 @@ impl P2pEngine {
                             peer_user_id,
                             reason: "对方已取消接收".to_string(),
                         });
-                        finish_cleanup(conn, ephemeral_guard, cancel_code, b"peer-cancelled");
                     }
                     Ok(Err(e)) => {
+                        evict_if_dead(&self.inner, &peer_user_id, &conn, "连接已断开");
                         let _ = self.inner.event_tx.send(P2pEvent::TransferFailed {
                             transfer_id: transfer_id.clone(),
                             peer_user_id,
                             reason: format!("等待对方完成确认失败: {e}"),
                         });
-                        finish_cleanup(conn, ephemeral_guard, 0u32.into(), b"ack-err");
                     }
                     Err(_) => {
                         let _ = self.inner.event_tx.send(P2pEvent::TransferFailed {
@@ -1018,7 +1469,6 @@ impl P2pEngine {
                             peer_user_id,
                             reason: "等待对方校验确认超时".to_string(),
                         });
-                        finish_cleanup(conn, ephemeral_guard, 0u32.into(), b"ack-timeout");
                     }
                 }
             }
@@ -1159,25 +1609,207 @@ impl P2pEngine {
                             return;
                         }
                     };
-                    let peer_addr = conn.remote_address();
-                    while let Ok((send, recv)) = conn.accept_bi().await {
-                        let inner_stream = inner_conn.clone();
-                        let conn_stream = conn.clone();
-                        tokio::spawn(async move {
-                            handle_incoming_stream(
-                                inner_stream,
-                                conn_stream,
-                                peer_addr,
-                                send,
-                                recv,
-                            )
-                            .await;
-                        });
-                    }
+                    run_connection_loop(inner_conn, conn, None, None).await;
                 });
             }
         });
     }
+}
+
+fn register_peer_link(inner: &Arc<P2pInner>, peer_user_id: String, link: PeerDirectLink) {
+    if peer_user_id.is_empty()
+        || link.conn.close_reason().is_some()
+        || inner.simulate_nat_block.load(Ordering::Relaxed)
+    {
+        return;
+    }
+    let mut guard = inner.peer_links.lock().unwrap();
+    // Replace any older entry without forcefully closing it so in-flight streams finish cleanly.
+    guard.insert(peer_user_id, link);
+}
+
+fn unregister_peer_link_if_same(
+    inner: &Arc<P2pInner>,
+    peer_user_id: &str,
+    stable_id: usize,
+    reason: String,
+    match_any_closed: bool,
+) {
+    let removed = {
+        let mut guard = inner.peer_links.lock().unwrap();
+        let should_remove = guard.get(peer_user_id).is_some_and(|entry| {
+            entry.conn.stable_id() == stable_id
+                || (match_any_closed && entry.conn.close_reason().is_some())
+        });
+        if should_remove {
+            guard.remove(peer_user_id)
+        } else {
+            None
+        }
+    };
+    if removed.is_some() {
+        let _ = inner.event_tx.send(P2pEvent::DirectLinkClosed {
+            peer_user_id: peer_user_id.to_string(),
+            reason,
+        });
+    }
+}
+
+async fn run_connection_loop(
+    inner: Arc<P2pInner>,
+    conn: quinn::Connection,
+    initial_peer: Option<(String, PunchStrategy, u32)>,
+    ephemeral_guard: Option<Arc<EphemeralEndpointGuard>>,
+) {
+    let peer_addr = conn.remote_address();
+    let stable_id = conn.stable_id();
+    let bound_peer_id = Arc::new(std::sync::Mutex::new(
+        initial_peer
+            .as_ref()
+            .filter(|(id, _, _)| !id.is_empty())
+            .map(|(id, _, _)| id.clone()),
+    ));
+
+    if let Some((peer_user_id, strategy, rtt_ms)) = initial_peer {
+        if !peer_user_id.is_empty() {
+            register_peer_link(
+                &inner,
+                peer_user_id,
+                PeerDirectLink {
+                    conn: conn.clone(),
+                    peer_addr,
+                    rtt_ms,
+                    strategy,
+                    _ephemeral_guard: ephemeral_guard.clone(),
+                },
+            );
+        }
+    }
+
+    while let Ok((send, recv)) = conn.accept_bi().await {
+        let inner_stream = inner.clone();
+        let conn_stream = conn.clone();
+        let bound_stream = bound_peer_id.clone();
+        let guard_stream = ephemeral_guard.clone();
+        tokio::spawn(async move {
+            handle_incoming_stream(
+                inner_stream,
+                conn_stream,
+                peer_addr,
+                bound_stream,
+                guard_stream,
+                send,
+                recv,
+            )
+            .await;
+        });
+    }
+
+    let bound = bound_peer_id.lock().unwrap().clone();
+    if let Some(peer_user_id) = bound {
+        let reason = conn
+            .close_reason()
+            .map(|e| format!("直连已断开: {e}"))
+            .unwrap_or_else(|| "直连已关闭".to_string());
+        unregister_peer_link_if_same(&inner, &peer_user_id, stable_id, reason, false);
+    }
+    drop(ephemeral_guard);
+}
+
+async fn maybe_bind_incoming_session(
+    inner: &Arc<P2pInner>,
+    conn: &quinn::Connection,
+    peer_addr: SocketAddr,
+    bound_peer_id: &Arc<std::sync::Mutex<Option<String>>>,
+    ephemeral_guard: &Option<Arc<EphemeralEndpointGuard>>,
+    session_id: &str,
+    from_user_id: Option<&str>,
+) -> bool {
+    let existing = bound_peer_id.lock().unwrap().clone();
+    if let Some(existing_peer) = existing {
+        if let Some(from_uid) = from_user_id {
+            if from_uid != existing_peer {
+                tracing::warn!(
+                    "拒绝复用连接上不匹配的发送方 ID: expected={}, actual={}",
+                    existing_peer,
+                    from_uid
+                );
+                return false;
+            }
+        }
+        // Still wake any pending responder punch if this session matches.
+        if let Some(expected) = inner.expected_sessions.lock().await.get_mut(session_id) {
+            if let Some(tx) = expected.quic_connected_tx.take() {
+                let _ = tx.send(peer_addr);
+            }
+        }
+        return true;
+    }
+
+    let bind_info = {
+        let mut sessions = inner.expected_sessions.lock().await;
+        if let Some(expected) = sessions.get_mut(session_id) {
+            if let Some(tx) = expected.quic_connected_tx.take() {
+                let _ = tx.send(peer_addr);
+            }
+            if !expected.peer_user_id.is_empty() {
+                if let Some(from_uid) = from_user_id {
+                    if from_uid != expected.peer_user_id {
+                        tracing::warn!(
+                            "拒绝未授权会话发送方 ID: session={}, expected={}, actual={}",
+                            session_id,
+                            expected.peer_user_id,
+                            from_uid
+                        );
+                        return false;
+                    }
+                }
+                Some((
+                    expected.peer_user_id.clone(),
+                    expected.rtt_ms.unwrap_or(1),
+                    expected.strategy.unwrap_or(PunchStrategy::Direct),
+                ))
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    };
+
+    if let Some((peer_user_id, rtt_ms, strategy)) = bind_info {
+        let newly_bound = {
+            let mut guard = bound_peer_id.lock().unwrap();
+            if guard.is_none() {
+                *guard = Some(peer_user_id.clone());
+                true
+            } else {
+                false
+            }
+        };
+        if newly_bound {
+            register_peer_link(
+                inner,
+                peer_user_id.clone(),
+                PeerDirectLink {
+                    conn: conn.clone(),
+                    peer_addr,
+                    rtt_ms,
+                    strategy,
+                    _ephemeral_guard: ephemeral_guard.clone(),
+                },
+            );
+            let _ = inner.event_tx.send(P2pEvent::DirectLinkEstablished {
+                session_id: session_id.to_string(),
+                peer_user_id,
+                peer_addr,
+                rtt_ms,
+                strategy,
+            });
+        }
+    }
+
+    true
 }
 
 async fn register_transfer_cancel_inner(
@@ -1202,10 +1834,13 @@ async fn clear_transfer_cancel_inner(inner: &P2pInner, transfer_id: &str) {
     inner.cancelled_transfers.lock().await.remove(transfer_id);
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_incoming_stream(
     inner: Arc<P2pInner>,
     conn: quinn::Connection,
     peer_addr: SocketAddr,
+    bound_peer_id: Arc<std::sync::Mutex<Option<String>>>,
+    ephemeral_guard: Option<Arc<EphemeralEndpointGuard>>,
     mut send: quinn::SendStream,
     mut recv: quinn::RecvStream,
 ) {
@@ -1218,7 +1853,17 @@ async fn handle_incoming_stream(
     };
 
     match header {
-        DirectStreamHeader::Probe { .. } => {
+        DirectStreamHeader::Probe { session_id } => {
+            let _ = maybe_bind_incoming_session(
+                &inner,
+                &conn,
+                peer_addr,
+                &bound_peer_id,
+                &ephemeral_guard,
+                &session_id,
+                None,
+            )
+            .await;
             let _ = write_json_frame(&mut send, &DirectStreamReply::ProbeOk).await;
             let _ = send.finish();
         }
@@ -1230,6 +1875,22 @@ async fn handle_incoming_stream(
             file_size,
             file_sha256,
         } => {
+            if !maybe_bind_incoming_session(
+                &inner,
+                &conn,
+                peer_addr,
+                &bound_peer_id,
+                &ephemeral_guard,
+                &session_id,
+                Some(&from_user_id),
+            )
+            .await
+            {
+                let _ = send.reset(1u32.into());
+                let _ = recv.stop(1u32.into());
+                return;
+            }
+
             let cancel_code = quinn::VarInt::from_u32(QUIC_CANCEL_CODE);
             let mut cancel_rx = register_transfer_cancel_inner(&inner, &transfer_id).await;
 
@@ -1273,7 +1934,6 @@ async fn handle_incoming_stream(
                         )) if close.error_code == cancel_code
                     );
                     if is_cancel {
-                        conn.close(cancel_code, b"peer-cancelled");
                         let _ = inner.event_tx.send(P2pEvent::TransferCancelled {
                             transfer_id,
                             peer_user_id: from_user_id,
@@ -1303,10 +1963,6 @@ async fn handle_incoming_stream(
                         peer_user_id: from_user_id,
                         reason: "已取消接收".to_string(),
                     });
-                    tokio::spawn(async move {
-                        let _ = tokio::time::timeout(Duration::from_millis(300), conn.closed()).await;
-                        conn.close(cancel_code, b"cancelled");
-                    });
                 } else {
                     let _ = write_json_frame(
                         &mut send,
@@ -1329,7 +1985,6 @@ async fn handle_incoming_stream(
                 clear_transfer_cancel_inner(&inner, &transfer_id).await;
                 let _ = recv.stop(cancel_code);
                 let _ = send.reset(cancel_code);
-                conn.close(cancel_code, b"cancelled");
                 let _ = inner.event_tx.send(P2pEvent::TransferCancelled {
                     transfer_id,
                     peer_user_id: from_user_id,
@@ -1408,15 +2063,10 @@ async fn handle_incoming_stream(
                         peer_user_id: from_user_id,
                         reason: "已取消接收".to_string(),
                     });
-                    tokio::spawn(async move {
-                        let _ = tokio::time::timeout(Duration::from_millis(300), conn.closed()).await;
-                        conn.close(cancel_code, b"cancelled");
-                    });
                 }
                 Err(StreamTransferError::PeerCancelled) => {
                     clear_transfer_cancel_inner(&inner, &transfer_id).await;
                     let _ = send.reset(cancel_code);
-                    conn.close(cancel_code, b"peer-cancelled");
                     let _ = inner.event_tx.send(P2pEvent::TransferCancelled {
                         transfer_id,
                         peer_user_id: from_user_id,
@@ -2247,6 +2897,532 @@ mod tests {
                 "partial file must be cleaned up on receiver after local cancel"
             );
         }
+
+        let _ = tokio::fs::remove_dir_all(&tmp).await;
+    }
+
+    #[tokio::test]
+    async fn persistent_link_reuses_single_hole_punch_for_multiple_bidirectional_files_and_survives_cancel()
+    {
+        use tokio::io::AsyncWriteExt;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "chat_p2p_persistent_{}",
+            uuid::Uuid::new_v4()
+        ));
+        let dir_a = tmp.join("a");
+        let dir_b = tmp.join("b");
+        tokio::fs::create_dir_all(&dir_a).await.unwrap();
+        tokio::fs::create_dir_all(&dir_b).await.unwrap();
+
+        let file1 = dir_a.join("f1.bin");
+        let payload1: Vec<u8> = (0..(128 * 1024)).map(|i| (i % 251) as u8).collect();
+        tokio::fs::write(&file1, &payload1).await.unwrap();
+
+        let file2 = dir_a.join("f2.bin");
+        let payload2: Vec<u8> = (0..(192 * 1024)).map(|i| ((i * 7 + 3) % 256) as u8).collect();
+        tokio::fs::write(&file2, &payload2).await.unwrap();
+
+        let file3 = dir_b.join("f3_reverse.bin");
+        let payload3: Vec<u8> = (0..(160 * 1024)).map(|i| ((i * 13 + 1) % 256) as u8).collect();
+        tokio::fs::write(&file3, &payload3).await.unwrap();
+
+        let big_cancel = dir_a.join("big_cancel.bin");
+        let big_size: u64 = 48 * 1024 * 1024;
+        {
+            let mut f = tokio::fs::File::create(&big_cancel).await.unwrap();
+            let block = vec![0x5Au8; 1024 * 1024];
+            for _ in 0..48 {
+                f.write_all(&block).await.unwrap();
+            }
+            f.flush().await.unwrap();
+        }
+
+        let file4 = dir_a.join("f4_after_cancel.bin");
+        let payload4: Vec<u8> = (0..(96 * 1024)).map(|i| ((i * 19 + 5) % 256) as u8).collect();
+        tokio::fs::write(&file4, &payload4).await.unwrap();
+
+        let (peer_a, mut rx_a) = P2pEngine::start_with_options(
+            "127.0.0.1:0".parse().unwrap(),
+            None,
+            None,
+            false,
+            None,
+            dir_a.clone(),
+        )
+        .unwrap();
+        let (peer_b, mut rx_b) = P2pEngine::start_with_options(
+            "127.0.0.1:0".parse().unwrap(),
+            None,
+            None,
+            false,
+            None,
+            dir_b.clone(),
+        )
+        .unwrap();
+
+        let cand_a = peer_a.discover_candidates().await;
+        let cand_b = peer_b.discover_candidates().await;
+
+        // 1. Punch ONCE via connectivity probe.
+        let sid = uuid::Uuid::new_v4().to_string();
+        let b_eng = peer_b.clone();
+        let b_sid = sid.clone();
+        let b_task = tokio::spawn(async move {
+            b_eng
+                .respond_hole_punch(
+                    &b_sid,
+                    "alice".into(),
+                    NatType::Cone,
+                    NatType::Cone,
+                    cand_a,
+                    Duration::from_secs(3),
+                )
+                .await
+        });
+        peer_a
+            .probe_direct_connectivity(
+                sid,
+                "bob".into(),
+                NatType::Cone,
+                NatType::Cone,
+                cand_b,
+                peer_b.cert_sha256().to_string(),
+                Duration::from_secs(3),
+            )
+            .await
+            .expect("initial probe must succeed");
+        b_task.await.unwrap().expect("responder punch must succeed");
+
+        assert!(peer_a.has_live_peer_link("bob"));
+        assert!(peer_b.has_live_peer_link("alice"));
+
+        // Helper for reusing an existing link in either direction.
+        async fn send_and_verify(
+            sender: &P2pEngine,
+            sender_id: &str,
+            sender_rx: &mut mpsc::UnboundedReceiver<P2pEvent>,
+            receiver: &P2pEngine,
+            receiver_id: &str,
+            receiver_rx: &mut mpsc::UnboundedReceiver<P2pEvent>,
+            path: PathBuf,
+            name: &str,
+            expected: &[u8],
+        ) {
+            let tid = uuid::Uuid::new_v4().to_string();
+            let s_eng = sender.clone();
+            let s_tid = tid.clone();
+            let s_uid = sender_id.to_string();
+            let r_uid = receiver_id.to_string();
+            let fname = name.to_string();
+            let fsize = expected.len() as u64;
+            let send_task = tokio::spawn(async move {
+                s_eng
+                    .send_file_on_existing_link(
+                        s_tid,
+                        s_uid,
+                        r_uid,
+                        path,
+                        fname,
+                        fsize,
+                        String::new(),
+                        Duration::from_secs(2),
+                    )
+                    .await
+            });
+
+            let mut saved = None;
+            while let Ok(Some(ev)) =
+                tokio::time::timeout(Duration::from_secs(5), receiver_rx.recv()).await
+            {
+                match ev {
+                    P2pEvent::IncomingFileOffer { transfer_id, .. } if transfer_id == tid => {
+                        assert!(receiver.respond_incoming_file(&transfer_id, true).await);
+                    }
+                    P2pEvent::TransferCompleted {
+                        transfer_id,
+                        saved_path,
+                        ..
+                    } if transfer_id == tid => {
+                        saved = saved_path;
+                        break;
+                    }
+                    P2pEvent::TransferFailed { reason, .. } => {
+                        panic!("transfer {name} failed on receiver: {reason}");
+                    }
+                    _ => {}
+                }
+            }
+            send_task
+                .await
+                .unwrap()
+                .expect("send_file_on_existing_link must succeed without re-punching");
+
+            let mut sender_ok = false;
+            while let Ok(Some(ev)) =
+                tokio::time::timeout(Duration::from_secs(3), sender_rx.recv()).await
+            {
+                if matches!(ev, P2pEvent::TransferCompleted { transfer_id, .. } if transfer_id == tid)
+                {
+                    sender_ok = true;
+                    break;
+                }
+            }
+            assert!(sender_ok, "sender must receive completion ack for {name}");
+            assert_eq!(tokio::fs::read(saved.unwrap()).await.unwrap(), expected);
+        }
+
+        // 2. Send 2 files A -> B over the SAME persistent link.
+        send_and_verify(
+            &peer_a,
+            "alice",
+            &mut rx_a,
+            &peer_b,
+            "bob",
+            &mut rx_b,
+            file1,
+            "f1.bin",
+            &payload1,
+        )
+        .await;
+        send_and_verify(
+            &peer_a,
+            "alice",
+            &mut rx_a,
+            &peer_b,
+            "bob",
+            &mut rx_b,
+            file2,
+            "f2.bin",
+            &payload2,
+        )
+        .await;
+
+        // 3. Send 1 file B -> A (reverse direction!) over the SAME persistent link.
+        send_and_verify(
+            &peer_b,
+            "bob",
+            &mut rx_b,
+            &peer_a,
+            "alice",
+            &mut rx_a,
+            file3,
+            "f3_reverse.bin",
+            &payload3,
+        )
+        .await;
+
+        // 4. Cancel a file mid-stream A -> B and verify the persistent link STILL survives!
+        {
+            let tid_c = uuid::Uuid::new_v4().to_string();
+            let a_eng = peer_a.clone();
+            let tid_send = tid_c.clone();
+            let send_cancel = tokio::spawn(async move {
+                a_eng
+                    .send_file_on_existing_link(
+                        tid_send,
+                        "alice".into(),
+                        "bob".into(),
+                        big_cancel,
+                        "big_cancel.bin".into(),
+                        big_size,
+                        String::new(),
+                        Duration::from_secs(2),
+                    )
+                    .await
+            });
+
+            let mut triggered = false;
+            let mut r_cancelled = false;
+            while let Ok(Some(ev)) =
+                tokio::time::timeout(Duration::from_secs(5), rx_b.recv()).await
+            {
+                match ev {
+                    P2pEvent::IncomingFileOffer { transfer_id, .. } if transfer_id == tid_c => {
+                        assert!(peer_b.respond_incoming_file(&transfer_id, true).await);
+                    }
+                    P2pEvent::TransferAccepted { transfer_id, .. }
+                    | P2pEvent::TransferProgress { transfer_id, .. }
+                        if transfer_id == tid_c && !triggered =>
+                    {
+                        triggered = true;
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                        peer_a.cancel_transfer(&tid_c).await;
+                    }
+                    P2pEvent::TransferCancelled { transfer_id, .. } if transfer_id == tid_c => {
+                        r_cancelled = true;
+                        break;
+                    }
+                    P2pEvent::TransferFailed { reason, .. } => {
+                        panic!("mid-stream cancel on persistent link failed: {reason}");
+                    }
+                    _ => {}
+                }
+            }
+            assert!(r_cancelled, "receiver must observe cancellation");
+            send_cancel.await.unwrap().expect("cancel returns Ok");
+            assert!(
+                peer_a.has_live_peer_link("bob"),
+                "sender persistent link must stay alive after stream cancel"
+            );
+            assert!(
+                peer_b.has_live_peer_link("alice"),
+                "receiver persistent link must stay alive after stream cancel"
+            );
+            while rx_a.try_recv().is_ok() {}
+            while rx_b.try_recv().is_ok() {}
+        }
+
+        // 5. Send another file A -> B on the surviving persistent link!
+        send_and_verify(
+            &peer_a,
+            "alice",
+            &mut rx_a,
+            &peer_b,
+            "bob",
+            &mut rx_b,
+            file4,
+            "f4_after_cancel.bin",
+            &payload4,
+        )
+        .await;
+
+        // 6. Simulate NAT block on B -> A must detect dead link quickly & return NoLiveLink.
+        peer_b.set_simulate_nat_block(true);
+        let res = peer_a
+            .send_file_on_existing_link(
+                uuid::Uuid::new_v4().to_string(),
+                "alice".into(),
+                "bob".into(),
+                dir_a.join("f1.bin"),
+                "f1.bin".into(),
+                payload1.len() as u64,
+                String::new(),
+                Duration::from_millis(600),
+            )
+            .await;
+        assert_eq!(res, Err(ExistingLinkUnavailable::NoLiveLink));
+        assert!(!peer_a.has_live_peer_link("bob"));
+
+        let _ = tokio::fs::remove_dir_all(&tmp).await;
+    }
+
+    #[tokio::test]
+    async fn persistent_link_works_over_ephemeral_birthday_attack_socket_both_directions() {
+        let tmp = std::env::temp_dir().join(format!(
+            "chat_sym_persistent_{}",
+            uuid::Uuid::new_v4()
+        ));
+        let dir_office = tmp.join("office");
+        let dir_home = tmp.join("home");
+        tokio::fs::create_dir_all(&dir_office).await.unwrap();
+        tokio::fs::create_dir_all(&dir_home).await.unwrap();
+
+        let file_a = dir_office.join("o1.bin");
+        let payload_a: Vec<u8> = (0..(96 * 1024)).map(|i| ((i * 5) % 256) as u8).collect();
+        tokio::fs::write(&file_a, &payload_a).await.unwrap();
+
+        let file_b = dir_home.join("h1.bin");
+        let payload_b: Vec<u8> = (0..(80 * 1024)).map(|i| ((i * 11) % 256) as u8).collect();
+        tokio::fs::write(&file_b, &payload_b).await.unwrap();
+
+        let home_pinholes: punch::ConePinholes = Arc::new(std::sync::Mutex::new(HashSet::new()));
+        let (office, mut rx_office) = P2pEngine::start_with_options(
+            "127.0.0.1:0".parse().unwrap(),
+            None,
+            None,
+            false,
+            None,
+            dir_office.clone(),
+        )
+        .unwrap();
+        let (home, mut rx_home) = P2pEngine::start_with_options(
+            "127.0.0.1:0".parse().unwrap(),
+            None,
+            None,
+            false,
+            Some(home_pinholes.clone()),
+            dir_home.clone(),
+        )
+        .unwrap();
+
+        let home_real_addr = home.local_addr();
+        let fake_office_stun = SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 12345);
+        let office_cands = vec![CandidateAddr {
+            addr: fake_office_stun,
+            kind: CandidateKind::ServerReflexive,
+        }];
+        let home_cands = vec![CandidateAddr {
+            addr: home_real_addr,
+            kind: CandidateKind::ServerReflexive,
+        }];
+        let ephem_band = Some((32768u16, 65535u16));
+
+        // 1. Punch ONCE via Phase 3 Birthday Attack (Office -> Home).
+        let sid = uuid::Uuid::new_v4().to_string();
+        let home_params = PunchParams {
+            session_id: sid.clone(),
+            my_nat: NatType::Cone,
+            peer_nat: NatType::SymmetricRandom,
+            peer_candidates: office_cands,
+            is_initiator: false,
+            total_timeout: Duration::from_secs(18),
+            birthday_socket_count: 192,
+            spray_port_range: ephem_band,
+            cone_pinholes: Some(home_pinholes),
+        };
+        let office_params = PunchParams {
+            session_id: sid,
+            my_nat: NatType::SymmetricRandom,
+            peer_nat: NatType::Cone,
+            peer_candidates: home_cands,
+            is_initiator: true,
+            total_timeout: Duration::from_secs(18),
+            birthday_socket_count: 192,
+            spray_port_range: ephem_band,
+            cone_pinholes: None,
+        };
+
+        let home_c = home.clone();
+        let t_home = tokio::spawn(async move {
+            home_c
+                .respond_hole_punch_with_params("office".into(), home_params)
+                .await
+        });
+        let office_c = office.clone();
+        let home_cert = home.cert_sha256().to_string();
+        let tid1 = uuid::Uuid::new_v4().to_string();
+        let src1 = file_a.clone();
+        let len1 = payload_a.len() as u64;
+        let t_office = tokio::spawn(async move {
+            office_c
+                .send_file_direct_with_params(
+                    tid1,
+                    "office".into(),
+                    "home".into(),
+                    office_params,
+                    home_cert,
+                    src1,
+                    "o1.bin".into(),
+                    len1,
+                    String::new(),
+                )
+                .await;
+        });
+
+        let mut saved1 = None;
+        while let Ok(Some(ev)) =
+            tokio::time::timeout(Duration::from_secs(22), rx_home.recv()).await
+        {
+            match ev {
+                P2pEvent::IncomingFileOffer { transfer_id, .. } => {
+                    assert!(home.respond_incoming_file(&transfer_id, true).await);
+                }
+                P2pEvent::TransferCompleted { saved_path, .. } => {
+                    saved1 = saved_path;
+                    break;
+                }
+                P2pEvent::TransferFailed { reason, .. } => panic!("dir1 failed: {reason}"),
+                _ => {}
+            }
+        }
+        let punch = t_home.await.unwrap().expect("birthday punch must succeed");
+        assert_eq!(punch.strategy, PunchStrategy::BirthdayAttack);
+        t_office.await.unwrap();
+        assert_eq!(tokio::fs::read(saved1.unwrap()).await.unwrap(), payload_a);
+
+        // Give home's event loop a tick if needed; both sides must keep the ephemeral link alive!
+        assert!(office.has_live_peer_link("home"));
+        assert!(home.has_live_peer_link("office"));
+
+        while rx_office.try_recv().is_ok() {}
+        while rx_home.try_recv().is_ok() {}
+
+        // 2. Reuse ephemeral socket link Office -> Home (NO re-punching!).
+        let tid2 = uuid::Uuid::new_v4().to_string();
+        let o_eng = office.clone();
+        let t2 = tid2.clone();
+        let f2 = file_a.clone();
+        let len2 = payload_a.len() as u64;
+        let s2 = tokio::spawn(async move {
+            o_eng
+                .send_file_on_existing_link(
+                    t2,
+                    "office".into(),
+                    "home".into(),
+                    f2,
+                    "o2_reused.bin".into(),
+                    len2,
+                    String::new(),
+                    Duration::from_secs(2),
+                )
+                .await
+        });
+        let mut saved2 = None;
+        while let Ok(Some(ev)) =
+            tokio::time::timeout(Duration::from_secs(5), rx_home.recv()).await
+        {
+            match ev {
+                P2pEvent::IncomingFileOffer { transfer_id, .. } if transfer_id == tid2 => {
+                    assert!(home.respond_incoming_file(&transfer_id, true).await);
+                }
+                P2pEvent::TransferCompleted {
+                    transfer_id,
+                    saved_path,
+                    ..
+                } if transfer_id == tid2 => {
+                    saved2 = saved_path;
+                    break;
+                }
+                P2pEvent::TransferFailed { reason, .. } => panic!("reused o2 failed: {reason}"),
+                _ => {}
+            }
+        }
+        s2.await.unwrap().expect("reused Office->Home must succeed");
+        assert_eq!(tokio::fs::read(saved2.unwrap()).await.unwrap(), payload_a);
+
+        // 3. Reuse ephemeral socket link Home -> Office (reverse direction, NO re-punching!).
+        let tid3 = uuid::Uuid::new_v4().to_string();
+        let h_eng = home.clone();
+        let t3 = tid3.clone();
+        let f3 = file_b.clone();
+        let len3 = payload_b.len() as u64;
+        let s3 = tokio::spawn(async move {
+            h_eng
+                .send_file_on_existing_link(
+                    t3,
+                    "home".into(),
+                    "office".into(),
+                    f3,
+                    "h1_reused.bin".into(),
+                    len3,
+                    String::new(),
+                    Duration::from_secs(2),
+                )
+                .await
+        });
+        let mut saved3 = None;
+        while let Ok(Some(ev)) =
+            tokio::time::timeout(Duration::from_secs(5), rx_office.recv()).await
+        {
+            match ev {
+                P2pEvent::IncomingFileOffer { transfer_id, .. } if transfer_id == tid3 => {
+                    assert!(office.respond_incoming_file(&transfer_id, true).await);
+                }
+                P2pEvent::TransferCompleted {
+                    transfer_id,
+                    saved_path,
+                    ..
+                } if transfer_id == tid3 => {
+                    saved3 = saved_path;
+                    break;
+                }
+                P2pEvent::TransferFailed { reason, .. } => panic!("reused h1 failed: {reason}"),
+                _ => {}
+            }
+        }
+        s3.await.unwrap().expect("reused Home->Office must succeed");
+        assert_eq!(tokio::fs::read(saved3.unwrap()).await.unwrap(), payload_b);
 
         let _ = tokio::fs::remove_dir_all(&tmp).await;
     }

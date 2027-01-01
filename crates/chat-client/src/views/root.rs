@@ -1325,6 +1325,16 @@ impl ChatApp {
                     .p2p_status_by_peer
                     .insert(peer_user_id, status);
             }
+            UiEvent::PeerP2pLinkClosed { peer_user_id } => {
+                if matches!(
+                    self.state.p2p_status_by_peer.get(&peer_user_id),
+                    Some(PeerP2pStatus::DirectReady { .. })
+                ) {
+                    self.state
+                        .p2p_status_by_peer
+                        .insert(peer_user_id, PeerP2pStatus::Unknown);
+                }
+            }
             UiEvent::FileTransferUpserted(item) => {
                 let peer_id = item.peer_user_id.clone();
                 let is_incoming = item.direction == crate::app_state::TransferDirection::Incoming;
