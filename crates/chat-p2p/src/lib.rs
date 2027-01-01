@@ -210,7 +210,8 @@ impl P2pEngine {
             socket.clone(),
             ctrl_tx,
             simulate_nat_block.clone(),
-        );
+        )
+        .context("configure multiplexed UDP socket")?;
         if let Some(pinholes) = cone_pinholes {
             mux_raw = mux_raw.with_cone_pinholes(pinholes);
         }
@@ -738,11 +739,14 @@ impl P2pEngine {
     ) -> Result<(quinn::Endpoint, tokio::task::JoinHandle<()>)> {
         let server_config = self.inner.identity.build_quinn_server_config()?;
         let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel::<(SocketAddr, Vec<u8>)>();
-        let mux = Arc::new(MuxUdpSocket::new(
-            socket.clone(),
-            ctrl_tx,
-            self.inner.simulate_nat_block.clone(),
-        ));
+        let mux = Arc::new(
+            MuxUdpSocket::new(
+                socket.clone(),
+                ctrl_tx,
+                self.inner.simulate_nat_block.clone(),
+            )
+            .context("configure ephemeral multiplexed UDP socket")?,
+        );
         let ep = quinn::Endpoint::new_with_abstract_socket(
             quinn::EndpointConfig::default(),
             Some(server_config),

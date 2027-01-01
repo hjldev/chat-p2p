@@ -203,8 +203,20 @@ where
         return Err("对方未提供可用的候选网络地址".to_string());
     }
 
-    let mut base_targets: Vec<SocketAddr> = params.peer_candidates.iter().map(|c| c.addr).collect();
-    base_targets.dedup();
+    // Order Loopback / HostLan ahead of ServerReflexive so same-LAN peers prefer direct LAN
+    // links instead of NAT hairpinning during Phase 1.
+    let mut ordered_candidates: Vec<&CandidateAddr> = params.peer_candidates.iter().collect();
+    ordered_candidates.sort_by_key(|c| match c.kind {
+        CandidateKind::Loopback => 0,
+        CandidateKind::HostLan => 1,
+        CandidateKind::ServerReflexive => 2,
+    });
+    let mut base_targets: Vec<SocketAddr> = Vec::with_capacity(ordered_candidates.len());
+    for c in ordered_candidates {
+        if !base_targets.contains(&c.addr) {
+            base_targets.push(c.addr);
+        }
+    }
 
     let session_id = session_id_to_bytes(&params.session_id);
     let (fb_tx, mut fb_rx) = mpsc::unbounded_channel();

@@ -92,10 +92,18 @@ fn default_transport_config() -> quinn::TransportConfig {
             .try_into()
             .expect("valid idle timeout"),
     ));
-    // Generous flow-control windows for high-throughput direct P2P file transfer.
-    transport.stream_receive_window(quinn::VarInt::from_u32(8 * 1024 * 1024));
-    transport.receive_window(quinn::VarInt::from_u32(16 * 1024 * 1024));
-    transport.send_window(16 * 1024 * 1024);
+    // Use BBR congestion control so minor WAN/Wi-Fi UDP loss never collapses throughput.
+    let mut bbr = quinn::congestion::BbrConfig::default();
+    bbr.initial_window(64 * 1024);
+    transport.congestion_controller_factory(Arc::new(bbr));
+    // Generous flow-control windows for high-BDP gigabit LAN & WAN direct P2P file transfer.
+    transport.stream_receive_window(quinn::VarInt::from_u32(16 * 1024 * 1024));
+    transport.receive_window(quinn::VarInt::from_u32(32 * 1024 * 1024));
+    transport.send_window(32 * 1024 * 1024);
+    // Enable Path MTU Discovery up to 1452 B (safe across Ethernet/PPPoE/IPv6).
+    let mut mtud = quinn::MtuDiscoveryConfig::default();
+    mtud.upper_bound(1452);
+    transport.mtu_discovery_config(Some(mtud));
     transport
 }
 

@@ -4,10 +4,10 @@ use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use tokio::fs::File;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, BufWriter};
 use tokio::sync::watch;
 
-const CHUNK_SIZE: usize = 256 * 1024; // 256 KiB chunks over QUIC stream for high large-file throughput
+const CHUNK_SIZE: usize = 512 * 1024; // 512 KiB chunks over QUIC stream & buffered disk I/O
 const MAX_FRAME_LEN: usize = 256 * 1024;
 
 /// Dedicated QUIC application error code signaling user-initiated transfer cancellation
@@ -358,10 +358,11 @@ where
 
     let safe_name = sanitize_file_name(file_name);
     let save_path = unique_dest_path(downloads_dir, &safe_name);
-    let mut file = File::create(&save_path)
+    let raw_file = File::create(&save_path)
         .await
         .with_context(|| format!("create destination file {}", save_path.display()))
         .map_err(StreamTransferError::Failed)?;
+    let mut file = BufWriter::with_capacity(CHUNK_SIZE, raw_file);
 
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; CHUNK_SIZE];
