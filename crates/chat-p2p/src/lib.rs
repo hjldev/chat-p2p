@@ -397,9 +397,38 @@ impl P2pEngine {
                         entry.rtt_ms = rtt_ms;
                     }
                 }
+                tracing::debug!(
+                    "复用持久直连校验通过: peer={}, remote={}, rtt={}ms",
+                    peer_user_id,
+                    link.peer_addr,
+                    rtt_ms
+                );
                 Some((link.peer_addr, rtt_ms, link.strategy))
             }
-            _ => {
+            Ok(other) => {
+                tracing::warn!(
+                    "复用持久直连校验响应异常，已淘汰旧连接: peer={}, remote={}, reply={:?}",
+                    peer_user_id,
+                    link.peer_addr,
+                    other
+                );
+                link.conn.close(0u32.into(), b"probe-failed");
+                unregister_peer_link_if_same(
+                    &self.inner,
+                    peer_user_id,
+                    stable_id,
+                    "直连探测无响应".to_string(),
+                    false,
+                );
+                None
+            }
+            Err(e) => {
+                tracing::warn!(
+                    "复用持久直连校验失败，已淘汰旧连接: peer={}, remote={}, err={:#}",
+                    peer_user_id,
+                    link.peer_addr,
+                    e
+                );
                 link.conn.close(0u32.into(), b"probe-failed");
                 unregister_peer_link_if_same(
                     &self.inner,
@@ -445,6 +474,15 @@ impl P2pEngine {
             nat_type,
         });
 
+        tracing::debug!(
+            "STUN 候选地址探测完成: local={}, reflexive={:?}, nat_type={:?}, count={}, candidates={:?}",
+            self.inner.local_addr,
+            res.reflexive_addr,
+            nat_type,
+            res.candidates.len(),
+            res.candidates
+        );
+
         DiscoveryResult {
             candidates: res.candidates,
             reflexive_addr: res.reflexive_addr,
@@ -473,8 +511,19 @@ impl P2pEngine {
         params: PunchParams,
         control: PunchControl,
     ) -> Result<PunchSuccess, String> {
+        let session_log = params.session_id.clone();
+        tracing::info!(
+            "开始 P2P 打洞: peer={}, session={}, my_nat={:?}, peer_nat={:?}, initiator={}, candidates={:?}",
+            peer_user_id,
+            session_log,
+            params.my_nat,
+            params.peer_nat,
+            params.is_initiator,
+            params.peer_candidates
+        );
         let event_tx = self.inner.event_tx.clone();
-        run_progressive_hole_punch_with_control(
+        let peer_log = peer_user_id.clone();
+        let res = run_progressive_hole_punch_with_control(
             self.inner.socket.clone(),
             self.inner.punch_sessions.clone(),
             self.inner.simulate_nat_block.clone(),
@@ -487,7 +536,25 @@ impl P2pEngine {
                 });
             },
         )
-        .await
+        .await;
+        match &res {
+            Ok(p) => tracing::info!(
+                "P2P 打洞成功: peer={}, session={}, addr={}, strategy={:?}, rtt={}ms, ephemeral={}",
+                peer_log,
+                session_log,
+                p.peer_addr,
+                p.strategy,
+                p.rtt_ms,
+                p.winning_socket.is_some()
+            ),
+            Err(e) => tracing::warn!(
+                "P2P 打洞失败: peer={}, session={}, reason={}",
+                peer_log,
+                session_log,
+                e
+            ),
+        }
+        res
     }
 
     /// Responder-side hole punching:
@@ -635,14 +702,46 @@ impl P2pEngine {
             });
 
             let inner = self.inner.clone();
+            let sid_log = session_id.clone();
+            let peer_log = peer_user_id.clone();
             tokio::spawn(async move {
                 let accept_res =
                     tokio::time::timeout(Duration::from_secs(15), ep_guard.endpoint.accept()).await;
                 pong_task.abort();
-                if let Ok(Some(incoming)) = accept_res {
-                    if let Ok(conn) = incoming.await {
-                        run_connection_loop(inner, conn, None, Some(ep_guard)).await;
-                        return;
+                match accept_res {
+                    Ok(Some(incoming)) => match incoming.await {
+                        Ok(conn) => {
+                            tracing::info!(
+                                "临时撞洞端口已接受 QUIC 入站连接: peer={}, session={}, remote={}",
+                                peer_log,
+                                sid_log,
+                                conn.remote_address()
+                            );
+                            run_connection_loop(inner, conn, None, Some(ep_guard)).await;
+                            return;
+                        }
+                        Err(e) => {
+                            tracing::warn!(
+                                "临时撞洞端口接受 QUIC 握手失败: peer={}, session={}, err={}",
+                                peer_log,
+                                sid_log,
+                                e
+                            );
+                        }
+                    },
+                    Ok(None) => {
+                        tracing::warn!(
+                            "临时撞洞端口 acceptor 已关闭: peer={}, session={}",
+                            peer_log,
+                            sid_log
+                        );
+                    }
+                    Err(_) => {
+                        tracing::warn!(
+                            "临时撞洞端口等待 QUIC 入站连接超时 (15s): peer={}, session={}",
+                            peer_log,
+                            sid_log
+                        );
                     }
                 }
                 // Drop `ep_guard` when accept timed out or failed so socket & task clean up.
@@ -708,16 +807,33 @@ impl P2pEngine {
             let connecting = ep
                 .connect_with(client_cfg, punched.peer_addr, P2P_SERVER_NAME)
                 .context("initiate ephemeral QUIC connection")?;
-            let conn = tokio::time::timeout(timeout, connecting)
-                .await
-                .map_err(|_| {
+            let conn = match tokio::time::timeout(timeout, connecting).await {
+                Ok(Ok(c)) => {
+                    tracing::info!(
+                        "P2P QUIC 握手成功: remote={}, ephemeral=true",
+                        punched.peer_addr
+                    );
+                    c
+                }
+                Ok(Err(e)) => {
                     ctrl_handle.abort();
-                    anyhow!("P2P QUIC 握手超时，无法直连")
-                })?
-                .map_err(|e| {
+                    tracing::warn!(
+                        "P2P QUIC 握手失败: remote={}, ephemeral=true, err={:#}",
+                        punched.peer_addr,
+                        e
+                    );
+                    return Err(anyhow!("P2P QUIC 握手失败: {e}"));
+                }
+                Err(_) => {
                     ctrl_handle.abort();
-                    anyhow!("P2P QUIC 握手失败: {e}")
-                })?;
+                    tracing::warn!(
+                        "P2P QUIC 握手失败: remote={}, ephemeral=true, err=timeout ({:?})",
+                        punched.peer_addr,
+                        timeout
+                    );
+                    return Err(anyhow!("P2P QUIC 握手超时，无法直连"));
+                }
+            };
             Ok((conn, Some((ep, ctrl_handle))))
         } else {
             let connecting = self
@@ -725,10 +841,31 @@ impl P2pEngine {
                 .endpoint
                 .connect_with(client_cfg, punched.peer_addr, P2P_SERVER_NAME)
                 .context("initiate QUIC connection")?;
-            let conn = tokio::time::timeout(timeout, connecting)
-                .await
-                .map_err(|_| anyhow!("P2P QUIC 握手超时，无法直连"))?
-                .context("P2P QUIC 握手失败")?;
+            let conn = match tokio::time::timeout(timeout, connecting).await {
+                Ok(Ok(c)) => {
+                    tracing::info!(
+                        "P2P QUIC 握手成功: remote={}, ephemeral=false",
+                        punched.peer_addr
+                    );
+                    c
+                }
+                Ok(Err(e)) => {
+                    tracing::warn!(
+                        "P2P QUIC 握手失败: remote={}, ephemeral=false, err={:#}",
+                        punched.peer_addr,
+                        e
+                    );
+                    return Err(anyhow!("P2P QUIC 握手失败: {e}"));
+                }
+                Err(_) => {
+                    tracing::warn!(
+                        "P2P QUIC 握手失败: remote={}, ephemeral=false, err=timeout ({:?})",
+                        punched.peer_addr,
+                        timeout
+                    );
+                    return Err(anyhow!("P2P QUIC 握手超时，无法直连"));
+                }
+            };
             Ok((conn, None))
         }
     }
@@ -819,7 +956,7 @@ impl P2pEngine {
             .await?;
 
         let (conn, ephemeral_guard) = self
-            .connect_direct_quic_on(&punched, &peer_cert_sha256, Duration::from_secs(4))
+            .connect_direct_quic_on(&punched, &peer_cert_sha256, Duration::from_secs(8))
             .await
             .map_err(|e| format!("UDP 打洞后 QUIC 直连验证失败: {e}"))?;
 
@@ -1135,7 +1272,7 @@ impl P2pEngine {
                 });
                 return;
             }
-            res = self.connect_direct_quic_on(&punched, &peer_cert_sha256, Duration::from_secs(5)) => match res {
+            res = self.connect_direct_quic_on(&punched, &peer_cert_sha256, Duration::from_secs(8)) => match res {
                 Ok(c) => c,
                 Err(e) => {
                     drop(on_link_ready);
@@ -1237,6 +1374,14 @@ impl P2pEngine {
         mut cancel_rx: watch::Receiver<bool>,
     ) {
         let cancel_code = quinn::VarInt::from_u32(QUIC_CANCEL_CODE);
+        tracing::info!(
+            "开始发送直连文件: transfer_id={}, peer={}, file={}, size={}, remote={}",
+            transfer_id,
+            peer_user_id,
+            file_name,
+            file_size,
+            conn.remote_address()
+        );
         let evict_if_dead = |inner: &Arc<P2pInner>, peer_uid: &str, c: &quinn::Connection, why: &str| {
             if c.close_reason().is_some() {
                 unregister_peer_link_if_same(inner, peer_uid, c.stable_id(), why.to_string(), false);
@@ -1246,6 +1391,12 @@ impl P2pEngine {
         let (mut send, mut recv) = match conn.open_bi().await {
             Ok(s) => s,
             Err(e) => {
+                tracing::warn!(
+                    "P2P 创建 QUIC 文件流失败 (transfer_id={}, peer={}, close_reason={:?}): {e:#}",
+                    transfer_id,
+                    peer_user_id,
+                    conn.close_reason()
+                );
                 self.clear_transfer_cancel(&transfer_id).await;
                 evict_if_dead(&self.inner, &peer_user_id, &conn, "连接已断开");
                 let _ = self.inner.event_tx.send(P2pEvent::TransferFailed {
@@ -1282,6 +1433,12 @@ impl P2pEngine {
             res = write_json_frame(&mut send, &header) => res,
         };
         if let Err(e) = offer_res {
+            tracing::warn!(
+                "P2P 发送文件元数据失败 (transfer_id={}, peer={}, close_reason={:?}): {e:#}",
+                transfer_id,
+                peer_user_id,
+                conn.close_reason()
+            );
             self.clear_transfer_cancel(&transfer_id).await;
             evict_if_dead(&self.inner, &peer_user_id, &conn, "连接已断开");
             let _ = self.inner.event_tx.send(P2pEvent::TransferFailed {
@@ -1321,6 +1478,12 @@ impl P2pEngine {
                     return;
                 }
                 Ok(Err(e)) => {
+                    tracing::warn!(
+                        "P2P 等待对方确认时连接中断 (transfer_id={}, peer={}, close_reason={:?}): {e:#}",
+                        transfer_id,
+                        peer_user_id,
+                        conn.close_reason()
+                    );
                     self.clear_transfer_cancel(&transfer_id).await;
                     evict_if_dead(&self.inner, &peer_user_id, &conn, "连接已断开");
                     let _ = self.inner.event_tx.send(P2pEvent::TransferFailed {
@@ -1331,6 +1494,12 @@ impl P2pEngine {
                     return;
                 }
                 Err(_) => {
+                    tracing::warn!(
+                        "P2P 等待对方确认超时 (transfer_id={}, peer={}, close_reason={:?})",
+                        transfer_id,
+                        peer_user_id,
+                        conn.close_reason()
+                    );
                     let _ = send.reset(cancel_code);
                     let _ = recv.stop(cancel_code);
                     self.clear_transfer_cancel(&transfer_id).await;
@@ -1361,6 +1530,11 @@ impl P2pEngine {
                 return;
             }
             DirectStreamReply::ProbeOk => {
+                tracing::warn!(
+                    "P2P 协议响应不匹配 (transfer_id={}, peer={}, reply=ProbeOk)",
+                    transfer_id,
+                    peer_user_id
+                );
                 self.clear_transfer_cancel(&transfer_id).await;
                 let _ = self.inner.event_tx.send(P2pEvent::TransferFailed {
                     transfer_id,
@@ -1410,6 +1584,12 @@ impl P2pEngine {
                     });
                 }
                 StreamTransferError::Failed(e) => {
+                    tracing::warn!(
+                        "P2P 文件发送中断 (transfer_id={}, peer={}, close_reason={:?}): {e:#}",
+                        transfer_id,
+                        peer_user_id,
+                        conn.close_reason()
+                    );
                     evict_if_dead(&self.inner, &peer_user_id, &conn, "连接已断开");
                     let _ = self.inner.event_tx.send(P2pEvent::TransferFailed {
                         transfer_id,
@@ -1434,11 +1614,17 @@ impl P2pEngine {
                 });
             }
             ack_res = tokio::time::timeout(
-                Duration::from_secs(30),
+                Duration::from_secs(120),
                 read_json_frame::<TransferCompleteAck>(&mut recv),
             ) => {
                 match ack_res {
                     Ok(Ok(ack)) if ack.verified => {
+                        tracing::info!(
+                            "直连文件发送完成: transfer_id={}, peer={}, size={}",
+                            transfer_id,
+                            peer_user_id,
+                            file_size
+                        );
                         let _ = self.inner.event_tx.send(P2pEvent::TransferCompleted {
                             transfer_id: transfer_id.clone(),
                             peer_user_id,
@@ -1446,6 +1632,12 @@ impl P2pEngine {
                         });
                     }
                     Ok(Ok(ack)) => {
+                        tracing::warn!(
+                            "P2P 对方文件校验失败 (transfer_id={}, peer={}): {}",
+                            transfer_id,
+                            peer_user_id,
+                            ack.message
+                        );
                         let _ = self.inner.event_tx.send(P2pEvent::TransferFailed {
                             transfer_id: transfer_id.clone(),
                             peer_user_id,
@@ -1460,6 +1652,12 @@ impl P2pEngine {
                         });
                     }
                     Ok(Err(e)) => {
+                        tracing::warn!(
+                            "P2P 等待对方完成确认失败 (transfer_id={}, peer={}, close_reason={:?}): {e:#}",
+                            transfer_id,
+                            peer_user_id,
+                            conn.close_reason()
+                        );
                         evict_if_dead(&self.inner, &peer_user_id, &conn, "连接已断开");
                         let _ = self.inner.event_tx.send(P2pEvent::TransferFailed {
                             transfer_id: transfer_id.clone(),
@@ -1468,6 +1666,11 @@ impl P2pEngine {
                         });
                     }
                     Err(_) => {
+                        tracing::warn!(
+                            "P2P 等待对方校验确认超时 (transfer_id={}, peer={})",
+                            transfer_id,
+                            peer_user_id
+                        );
                         let _ = self.inner.event_tx.send(P2pEvent::TransferFailed {
                             transfer_id: transfer_id.clone(),
                             peer_user_id,
@@ -1609,7 +1812,7 @@ impl P2pEngine {
                     let conn = match incoming.await {
                         Ok(c) => c,
                         Err(e) => {
-                            tracing::debug!("incoming QUIC connection failed: {}", e);
+                            tracing::warn!("incoming QUIC connection failed: {}", e);
                             return;
                         }
                     };
@@ -1711,8 +1914,14 @@ async fn run_connection_loop(
 
     let bound = bound_peer_id.lock().unwrap().clone();
     if let Some(peer_user_id) = bound {
-        let reason = conn
-            .close_reason()
+        let close_reason = conn.close_reason();
+        tracing::warn!(
+            "P2P 持久直连已关闭 (peer={}, remote={}, reason={:?})",
+            peer_user_id,
+            peer_addr,
+            close_reason
+        );
+        let reason = close_reason
             .map(|e| format!("直连已断开: {e}"))
             .unwrap_or_else(|| "直连已关闭".to_string());
         unregister_peer_link_if_same(&inner, &peer_user_id, stable_id, reason, false);
@@ -1915,6 +2124,14 @@ async fn handle_incoming_stream(
                 file_size,
                 peer_addr,
             });
+            tracing::info!(
+                "收到直连文件请求: transfer_id={}, from={}, file={}, size={}, remote={}",
+                transfer_id,
+                from_user_id,
+                file_name,
+                file_size,
+                peer_addr
+            );
 
             // Wait for receiver Accept/Reject, while simultaneously detecting if the sender
             // cancels or disconnects before the receiver responds.
@@ -1944,6 +2161,13 @@ async fn handle_incoming_stream(
                             reason: "对方已取消发送".to_string(),
                         });
                     } else {
+                        tracing::warn!(
+                            "P2P 等待接收确认期间发送方连接异常断开 (transfer_id={}, from={}, read_res={:?}, close_reason={:?})",
+                            transfer_id,
+                            from_user_id,
+                            read_res,
+                            conn.close_reason()
+                        );
                         let _ = inner.event_tx.send(P2pEvent::TransferFailed {
                             transfer_id,
                             peer_user_id: from_user_id,
@@ -2006,6 +2230,12 @@ async fn handle_incoming_stream(
                         reason: "对方已取消发送".to_string(),
                     });
                 } else {
+                    tracing::warn!(
+                        "P2P 回复接收确认失败 (transfer_id={}, from={}, close_reason={:?}): {e:#}",
+                        transfer_id,
+                        from_user_id,
+                        conn.close_reason()
+                    );
                     let _ = inner.event_tx.send(P2pEvent::TransferFailed {
                         transfer_id,
                         peer_user_id: from_user_id,
@@ -2053,6 +2283,13 @@ async fn handle_incoming_stream(
                     )
                     .await;
                     let _ = send.finish();
+                    tracing::info!(
+                        "直连文件接收完成: transfer_id={}, from={}, size={}, path={}",
+                        transfer_id,
+                        from_user_id,
+                        file_size,
+                        saved_path.display()
+                    );
                     let _ = inner.event_tx.send(P2pEvent::TransferCompleted {
                         transfer_id,
                         peer_user_id: from_user_id,
@@ -2078,6 +2315,12 @@ async fn handle_incoming_stream(
                     });
                 }
                 Err(StreamTransferError::Failed(e)) => {
+                    tracing::warn!(
+                        "P2P 接收文件失败 (transfer_id={}, peer={}, close_reason={:?}): {e:#}",
+                        transfer_id,
+                        from_user_id,
+                        conn.close_reason()
+                    );
                     clear_transfer_cancel_inner(&inner, &transfer_id).await;
                     let _ = write_json_frame(
                         &mut send,

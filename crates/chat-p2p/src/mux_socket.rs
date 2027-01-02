@@ -122,9 +122,20 @@ impl AsyncUdpSocket for MuxUdpSocket {
         if let Some(pinholes) = &self.cone_pinholes {
             pinholes.lock().unwrap().insert(transmit.destination);
         }
-        self.socket.try_io(Interest::WRITABLE, || {
+        match self.socket.try_io(Interest::WRITABLE, || {
             self.state.send((&*self.socket).into(), transmit)
-        })
+        }) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => Err(e),
+            Err(e) => {
+                tracing::debug!(
+                    "MuxUdpSocket transient send error to {} (ignored): {}",
+                    transmit.destination,
+                    e
+                );
+                Ok(())
+            }
+        }
     }
 
     fn poll_recv(
@@ -143,13 +154,13 @@ impl AsyncUdpSocket for MuxUdpSocket {
                 self.state.recv((&*self.socket).into(), bufs, meta)
             }) {
                 Ok(n) => n,
-                Err(e)
-                    if e.kind() == io::ErrorKind::WouldBlock
-                        || e.kind() == io::ErrorKind::ConnectionReset =>
-                {
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+                Err(e) => {
+                    // Match Quinn's TokioRuntime::poll_recv: never terminate EndpointDriver on
+                    // transient UDP/ICMP errors (e.g. ECONNREFUSED, EHOSTUNREACH, EMSGSIZE).
+                    tracing::debug!("MuxUdpSocket transient recv error (ignored): {}", e);
                     continue;
                 }
-                Err(e) => return Poll::Ready(Err(e)),
             };
 
             let mut write_idx = 0usize;

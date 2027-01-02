@@ -445,6 +445,23 @@ fn render_timeline_item(
 
 /// WeChat-style File Transfer Card showing P2P hole-punching state, live progress,
 /// Accept/Reject controls, Open-in-Finder, or clear "Direct Unavailable" fallback notice.
+fn is_mid_transfer_failure(reason: &str) -> bool {
+    const PREFIXES: &[&str] = &[
+        "直连发送文件中断",
+        "接收文件失败",
+        "对方文件校验失败",
+        "等待对方完成确认",
+        "等待对方校验确认",
+        "本地文件",
+        "文件大小不匹配",
+        "文件 SHA-256",
+        "发送方连接已断开",
+        "等待对方确认时连接中断",
+        "对方长时间未响应",
+    ];
+    PREFIXES.iter().any(|p| reason.starts_with(p))
+}
+
 fn render_file_card(transfer: FileTransferItem, cx: &mut Context<ChatApp>) -> impl IntoElement {
     let (ext_label, ext_color) = file_badge_meta(&transfer.file_name);
     let size_text = format_bytes(transfer.file_size);
@@ -460,8 +477,12 @@ fn render_file_card(transfer: FileTransferItem, cx: &mut Context<ChatApp>) -> im
         .active(colors::c(0x05964B).into());
 
     let (footer_text, footer_color) = match &transfer.status {
-        FileTransferStatus::FailedDirectUnavailable { .. } => {
-            ("P2P 打洞失败 · 未经服务器中转", colors::ERR_RED)
+        FileTransferStatus::FailedDirectUnavailable { reason } => {
+            if is_mid_transfer_failure(reason) {
+                ("P2P 直连传输失败 · 未经服务器中转", colors::ERR_RED)
+            } else {
+                ("P2P 打洞失败 · 未经服务器中转", colors::ERR_RED)
+            }
         }
         FileTransferStatus::Cancelled { .. } => {
             ("传输已取消 · 未经服务器中转", colors::TEXT_MUTED)
@@ -733,36 +754,43 @@ fn render_file_card(transfer: FileTransferItem, cx: &mut Context<ChatApp>) -> im
             .child(format!("传输已取消 · {}", reason))
             .into_any_element(),
 
-        FileTransferStatus::FailedDirectUnavailable { reason } => div()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .px_2()
-            .py(px(6.0))
-            .rounded(px(4.0))
-            .bg(colors::c(colors::ERR_BG))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .text_xs()
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(colors::c(colors::ERR_RED))
-                    .child(
-                        Icon::new(IconName::CircleX)
-                            .size(px(13.0))
-                            .text_color(colors::c(colors::ERR_RED)),
-                    )
-                    .child("无法直连，文件传输已中止"),
-            )
-            .child(
-                div()
-                    .text_size(px(11.0))
-                    .text_color(colors::c(0xA63A3E))
-                    .child(reason.clone()),
-            )
-            .into_any_element(),
+        FileTransferStatus::FailedDirectUnavailable { reason } => {
+            let title = if is_mid_transfer_failure(reason) {
+                "直连传输中断"
+            } else {
+                "无法直连，文件传输已中止"
+            };
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .px_2()
+                .py(px(6.0))
+                .rounded(px(4.0))
+                .bg(colors::c(colors::ERR_BG))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(colors::c(colors::ERR_RED))
+                        .child(
+                            Icon::new(IconName::CircleX)
+                                .size(px(13.0))
+                                .text_color(colors::c(colors::ERR_RED)),
+                        )
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(colors::c(0xA63A3E))
+                        .child(reason.clone()),
+                )
+                .into_any_element()
+        }
     };
 
     div()
