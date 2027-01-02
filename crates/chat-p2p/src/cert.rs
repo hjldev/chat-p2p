@@ -14,6 +14,17 @@ use std::time::Duration;
 pub const P2P_ALPN: &[u8] = b"chat-p2p/1";
 pub const P2P_SERVER_NAME: &str = "chat-p2p.local";
 
+// `quinn-proto` 0.11.19 hardcodes `Assembler::MAX_CHUNKS = 1024` as an anti-DoS cap on
+// non-contiguous out-of-order gaps in a single stream receive buffer. Setting
+// `stream_receive_window` too large (e.g. 16 MiB) allows thousands of packets in flight on
+// one stream, so scattered UDP packet loss can exceed 1024 gaps and trigger
+// `INTERNAL_ERROR: "too many gaps in stream buffer"`.
+// At 1.5 MiB, worst-case alternating 1-packet loss across 1,150 B payload packets produces
+// at most ~683 gaps (< 1024) while still sustaining ~136 MB/s at 11 ms RTT.
+const STREAM_RECEIVE_WINDOW_BYTES: u32 = 1_536 * 1024;
+const CONNECTION_RECEIVE_WINDOW_BYTES: u32 = 6 * 1024 * 1024;
+const CONNECTION_SEND_WINDOW_BYTES: u64 = 4 * 1024 * 1024;
+
 /// Ephemeral per-instance Ed25519 TLS identity for mutually authenticated P2P QUIC links.
 #[derive(Clone)]
 pub struct PeerIdentity {
@@ -96,10 +107,11 @@ fn default_transport_config() -> quinn::TransportConfig {
     let mut bbr = quinn::congestion::BbrConfig::default();
     bbr.initial_window(64 * 1024);
     transport.congestion_controller_factory(Arc::new(bbr));
-    // Generous flow-control windows for high-BDP gigabit LAN & WAN direct P2P file transfer.
-    transport.stream_receive_window(quinn::VarInt::from_u32(16 * 1024 * 1024));
-    transport.receive_window(quinn::VarInt::from_u32(32 * 1024 * 1024));
-    transport.send_window(32 * 1024 * 1024);
+    // Keep per-stream receive window bounded below `quinn-proto`'s `MAX_CHUNKS = 1024` gap limit
+    // while retaining ample BDP headroom for high-speed LAN & WAN file transfers.
+    transport.stream_receive_window(quinn::VarInt::from_u32(STREAM_RECEIVE_WINDOW_BYTES));
+    transport.receive_window(quinn::VarInt::from_u32(CONNECTION_RECEIVE_WINDOW_BYTES));
+    transport.send_window(CONNECTION_SEND_WINDOW_BYTES);
     // Enable Path MTU Discovery up to 1452 B (safe across Ethernet/PPPoE/IPv6).
     let mut mtud = quinn::MtuDiscoveryConfig::default();
     mtud.upper_bound(1452);
@@ -366,5 +378,14 @@ mod tests {
             .unwrap()
             .await;
         assert!(res.is_err(), "wrong pinned fingerprint must fail TLS handshake");
+    }
+
+    #[test]
+    fn stream_receive_window_stays_below_quinn_gap_limit() {
+        // Worst-case 50% alternating 1-packet loss at typical QUIC payload (~1,150 B)
+        // must stay strictly below `quinn-proto` 0.11.19 `Assembler::MAX_CHUNKS = 1024`.
+        assert!((STREAM_RECEIVE_WINDOW_BYTES as usize) / (2 * 1_150) < 1_024);
+        assert!(CONNECTION_RECEIVE_WINDOW_BYTES >= STREAM_RECEIVE_WINDOW_BYTES);
+        assert!(CONNECTION_SEND_WINDOW_BYTES >= STREAM_RECEIVE_WINDOW_BYTES as u64);
     }
 }
